@@ -31,6 +31,7 @@ ROOT = Path(__file__).resolve().parent.parent
 BUY_AND_HOLD = 3327.52
 FPS = 118.5
 EVAL_SECONDS = 180.0
+DEAD_PID = 999_999  # aucun processus ne porte ce numéro (sous Windows, les pid sont des multiples de 4)
 
 # Nom du dataset -> (volatilité horaire, buy & hold sur tout le dataset). Valeurs inventées,
 # dont la moyenne vaut le vrai buy & hold de référence (3327.52).
@@ -281,8 +282,11 @@ def make_fake_run(name: str = "fake_demo", state: str = "training", step: int | 
                 "evaluating": cfg["eval_every"]}.get(state, int(timesteps * 0.62))
     if pid is None:
         pid = os.getpid()
-    if state == "crashed":
-        pid = 999_999  # aucun processus ne porte ce numéro
+    if state in ("crashed", "finished", "stopped", "error"):
+        # Processus disparu (planté) ou fermé (run terminé) : aucun processus ne porte ce numéro.
+        # Un run terminé dont le processus vit encore (fermeture de WandB) est un cas à part,
+        # que les tests construisent eux-mêmes (sinon le pid vivant du test le rendrait « occupé »).
+        pid = DEAD_PID
     started = datetime.now() - timedelta(seconds=step / FPS + 200)
 
     if state in ("starting", "baseline"):

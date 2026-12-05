@@ -501,8 +501,121 @@ def render_run(name: str, run_dir: Path, status: dict | None, state: str) -> Non
     section_details(run_dir, state, cfg, status)
 
 
+# =========================================================================== nom, note, corbeille
+def _show_messages(area, messages) -> None:
+    for kind, text in messages or []:
+        icon = {"success": ":material/check_circle:", "warning": ":material/warning:",
+                "error": ":material/error:"}.get(kind, ":material/info:")
+        getattr(area, kind if kind in ("success", "warning", "error") else "info")(text, icon=icon)
+
+
+def _save_name_notes(run: dict, cfg: dict, url: str | None, msg_area) -> None:
+    """Bouton « Enregistrer » : renomme le run et/ou change sa note (+ WandB si demandé)."""
+    old = run["name"]
+    new = str(st.session_state.get("rename_name") or "").strip()
+    notes = str(st.session_state.get("rename_notes") or "").strip()
+    sync = bool(url) and bool(st.session_state.get("rename_wandb"))
+    err = B.validate_new_name(new, old)
+    if err:
+        msg_area.error(err, icon=":material/error:")
+        return
+    if new == old and notes == str(cfg.get("notes") or "").strip() and not sync:
+        msg_area.info("Rien n'a changé : même nom et même note.", icon=":material/info:")
+        return
+    with st.spinner("Enregistrement…" + (" (WandB peut prendre quelques secondes)" if sync else "")):
+        res = B.rename_run(run["dir"], new, notes, sync_wandb=sync)
+    if not res["ok"]:
+        msg_area.error(res["error"], icon=":material/error:")
+        return
+    done = []
+    if res["name"] != old:
+        done.append(f"Run renommé : « {old} » → « {res['name']} ».")
+        # pour la page « Comparer les runs » : le run reste sélectionné sous son nouveau nom
+        renamed = {k: (res["name"] if v == old else v)
+                   for k, v in (st.session_state.get("renamed_runs") or {}).items()}
+        renamed[old] = res["name"]
+        st.session_state["renamed_runs"] = renamed
+    if notes != str(cfg.get("notes") or "").strip():
+        done.append("Note enregistrée." if notes else "Note effacée.")
+    if res["wandb"] == "ok":
+        done.append("WandB mis à jour aussi.")
+    messages = [("success", " ".join(done))] if done else []
+    messages += [("warning", w) for w in res["warnings"]]
+    st.session_state["manage_msg"] = messages
+    st.session_state["pending_run"] = res["name"]  # la page reste sur le run (nouveau nom)
+    st.rerun()
+
+
+def manage_run(run: dict, active: bool, url: str | None, msg_area) -> None:
+    """Popovers « Nom et note » et « Mettre à la corbeille » du run sélectionné."""
+    name = run["name"]
+    # Run « Erreur » / « Terminé » dont le processus n'est pas encore fermé (fermeture de WandB...) :
+    # il écrit encore dans son dossier, comme un run actif.
+    closing = not active and B.run_is_busy(run.get("status"))
+    if active or closing:
+        with st.popover("Nom et note", icon=":material/edit:"):
+            st.markdown("**Nom et note**")
+            if closing:
+                st.info("Le processus d'entraînement de ce run n'est pas encore fermé (il termine l'envoi à "
+                        "WandB ou l'écriture de ses fichiers) : son nom et sa note pourront être changés ici "
+                        "dans quelques secondes. Clique sur « Actualiser ». S'il reste bloqué, ferme ce "
+                        "processus python dans le Gestionnaire des tâches.", icon=":material/lock_clock:")
+            else:
+                st.info("Le run tourne encore : son nom et sa note pourront être changés ici quand "
+                        "l'entraînement sera terminé (en attendant, le processus écrit dans son dossier).",
+                        icon=":material/lock_clock:")
+        return
+
+    cfg = B.load_run_config(run["dir"])
+    # préremplissage quand on change de run (ou quand Streamlit a oublié les champs)
+    if st.session_state.get("_rename_for") != name or "rename_name" not in st.session_state:
+        st.session_state["rename_name"] = name
+        st.session_state["rename_notes"] = str(cfg.get("notes") or "")
+        st.session_state["rename_wandb"] = bool(url)
+        st.session_state["_rename_for"] = name
+
+    with st.popover("Nom et note", icon=":material/edit:"):
+        with st.form("rename_form", border=False, enter_to_submit=False):
+            st.text_input("Nom du run", key="rename_name", max_chars=100,
+                          help=f"Renomme le dossier runs/<nom>/. {B.RUN_NAME_RULES[0].upper()}"
+                               f"{B.RUN_NAME_RULES[1:]}.")
+            st.text_area("Note", key="rename_notes", height=110,
+                         placeholder="Ex. : levier x2, graine 1 — pour comparer avec la graine 0",
+                         help="Texte libre pour te souvenir de ce que teste ce run (affiché dans le suivi).")
+            st.checkbox("Mettre à jour aussi dans WandB", key="rename_wandb", disabled=not url,
+                        help="Change aussi le nom et la note du run sur le site de WandB (les courbes "
+                             "restent les mêmes)." if url else
+                        "Ce run n'a pas de page WandB : seul le dossier local est modifié.")
+            submitted = st.form_submit_button("Enregistrer", type="primary", icon=":material/save:",
+                                              key="rename_save")
+        st.caption("Les fichiers du run (modèles, courbes, résultats) ne changent pas : seul le nom "
+                   "du dossier et la note de config.json sont modifiés.")
+    if submitted:
+        _save_name_notes(run, cfg, url, msg_area)
+
+    with st.popover("Mettre à la corbeille", icon=":material/delete:"):
+        st.markdown(f"**Mettre « {name} » à la corbeille ?**")
+        st.caption("Le dossier est déplacé dans `runs/_corbeille/` : rien n'est supprimé définitivement "
+                   "(pour le récupérer, remets le dossier dans `runs/` à la main). Le run WandB n'est "
+                   "pas touché.")
+        sure = st.checkbox("Oui, je veux mettre ce run à la corbeille", key=f"trash_confirm_{name}")
+        if st.button("Mettre à la corbeille", type="primary", icon=":material/delete:", disabled=not sure,
+                     key="trash_btn"):
+            res = B.trash_run(run["dir"])
+            if res["ok"]:
+                st.session_state.pop("selected_run", None)  # retour au run le plus récent
+                st.session_state["manage_msg"] = [(
+                    "success", f"« {name} » a été mis à la corbeille : "
+                               f"`runs/_corbeille/{Path(res['trash_dir']).name}`.")]
+                st.rerun()
+            else:
+                msg_area.error(res["error"], icon=":material/error:")
+
+
 # =========================================================================== page
 st.title("Suivi en direct")
+msg_area = st.container()  # messages de « Nom et note » / « Mettre à la corbeille »
+_show_messages(msg_area, st.session_state.pop("manage_msg", None))
 
 runs = B.run_summaries()
 pending = st.session_state.pop("pending_run", None)
@@ -562,6 +675,7 @@ with st.container(horizontal=True, vertical_alignment="bottom", gap="small"):
     url = (run.get("status") or {}).get("wandb_url")
     if url:
         st.link_button("WandB", url, icon=":material/open_in_new:", help="Ouvrir ce run dans WandB")
+    manage_run(run, active, url, msg_area)
 
 
 def live_panel(name: str, run_dir: str, page_state: str) -> None:

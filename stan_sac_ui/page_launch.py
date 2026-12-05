@@ -400,6 +400,25 @@ with side_col:
     for w in warnings:
         st.warning(w, icon=":material/warning:")
 
+    # Rappel (non bloquant) : un nom automatique et une note vide se retrouvent mal ensuite
+    auto_name = B.is_auto_name(run_name)
+    no_notes = not values["notes"]
+    if auto_name or no_notes:
+        what, examples, why = [], [], []
+        if auto_name:
+            what.append("un nom parlant")
+            examples.append("`stan_sac_levier3_seed1`")
+            why.append(f"« {run_name} » est un nom automatique (date et heure)")
+        if no_notes:
+            what.append("une note")
+            examples.append("« levier x3 pour voir si le risque paie »")
+            why.append("la note est vide")
+        st.warning(
+            f"Pense à donner {' et '.join(what)} à ce run (ex. {', '.join(examples)}) : "
+            f"{' et '.join(why)}. Tu t'y retrouveras mieux dans le suivi, la comparaison et WandB. "
+            "Tu pourras aussi les changer après coup dans « Suivi en direct ».",
+            icon=":material/edit_note:")
+
     launch = st.button("Lancer l'entraînement", type="primary", icon=":material/rocket_launch:",
                        width="stretch", disabled=bool(errors) or cfg is None,
                        key="btn_launch")

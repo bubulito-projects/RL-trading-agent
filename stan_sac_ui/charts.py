@@ -325,3 +325,130 @@ def per_dataset_figure(datasets: list[str], agent: list[float], buy_and_hold: li
     fig.update_yaxes(type="log", tickformat=",.0f", title_text="Valeur finale (échelle log)")
     return _base(fig, height)
 
+
+
+# --------------------------------------------------------------------------- comparaison de runs
+# Couleurs des groupes de seeds : ordre fixe (validé daltonisme, palette de référence de
+# l'app), jamais recyclé. Au-delà de 8 groupes : gris.
+GROUP_COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
+OTHER = "#8c8c8c"
+# Échelle divergente : rouge (pire que le buy & hold) <-> gris neutre (0) <-> bleu (mieux)
+DIVERGING = [[0.0, "#a3191b"], [0.25, "#ec4647"], [0.5, "#efefef"], [0.75, "#519ced"], [1.0, "#1757ac"]]
+BH2 = "#5c5c5c"
+
+
+def group_color(i: int) -> str:
+    return GROUP_COLORS[i] if 0 <= i < len(GROUP_COLORS) else OTHER
+
+
+def _ref_lines(fig: go.Figure, buy_and_hold: float | None, bh_x2: float | None) -> int:
+    """Lignes horizontales de référence (au-dessus des barres) : buy & hold, et buy & hold avec
+    levier ×2. Leur valeur est dans la légende (pas d'étiquette sur le graphique : elle
+    chevaucherait les barres). Renvoie le nombre de lignes ajoutées."""
+    n = 0
+    for value, name, color, dash in (
+        (buy_and_hold, "Buy & hold {}", MARKET, "dash"),
+        (bh_x2, "Buy & hold avec levier ×2 ≈ {} (borne haute)", BH2, "dot"),
+    ):
+        if value is None or not math.isfinite(value):
+            continue
+        fig.add_hline(y=value, line=dict(color=color, width=1.6, dash=dash), layer="above")
+        fig.add_trace(go.Scatter(x=[None], y=[None], mode="lines", name=name.format(fmt.num(value)),
+                                 line=dict(color=color, width=1.6, dash=dash), hoverinfo="skip"))
+        n += 1
+    return n
+
+
+def _wrap_label(label: str) -> str:
+    return str(label).replace(" · ", "<br>")
+
+
+def compare_runs_figure(runs: list[str], scores: list[float], groups: list[str], colors: dict[str, str],
+                        buy_and_hold: float | None, bh_x2: float | None = None,
+                        height: int = 440) -> go.Figure:
+    """Score final par run (une barre par run, couleur = groupe de seeds) + buy & hold.
+    `runs` est déjà dans l'ordre d'affichage (runs d'un même groupe côte à côte)."""
+    fig = go.Figure()
+    for g in dict.fromkeys(groups):  # une trace par groupe (légende), dans l'ordre d'apparition
+        idx = [i for i, x in enumerate(groups) if x == g]
+        fig.add_trace(go.Bar(
+            x=[runs[i] for i in idx], y=[scores[i] for i in idx], name=g,
+            marker=dict(color=colors.get(g, OTHER), line=dict(width=0)),
+            texttemplate="%{y:,.0f}", textposition="outside", cliponaxis=False,
+            textfont=dict(size=11),
+            hovertemplate="<b>%{x}</b><br>Score : %{y:,.0f}<extra>" + g + "</extra>",
+        ))
+    n_refs = _ref_lines(fig, buy_and_hold, bh_x2)
+    vals = [v for v in list(scores) + [buy_and_hold or 0, bh_x2 or 0] if v is not None and math.isfinite(v)]
+    top = max(vals) if vals else 1.0
+    fig.update_xaxes(categoryorder="array", categoryarray=list(runs), tickangle=-30)
+    fig.update_yaxes(range=[0, top * 1.14], tickformat=",.0f", title_text="Valeur finale moyenne")
+    fig.update_layout(barmode="overlay", bargap=0.35)
+    n_items = len(set(groups)) + n_refs  # lignes de la légende (verticale, sous le graphique)
+    fig = _base(fig, height + 22 * n_items, legend_bottom=True, bottom=100 + 22 * n_items)
+    fig.update_layout(hovermode="closest", legend=dict(orientation="v"))
+    return fig
+
+
+def compare_groups_figure(labels: list[str], means: list[float], stds: list[float], ns: list[int],
+                          colors: dict[str, str], points: list[tuple[str, str, float]],
+                          buy_and_hold: float | None, bh_x2: float | None = None,
+                          height: int = 440) -> go.Figure:
+    """Moyenne par groupe de seeds avec barres d'erreur (± 1 écart-type) et chaque run en point.
+    points : (libellé du groupe, nom du run, score)."""
+    x = [_wrap_label(lab) + f"<br><i>n = {n}</i>" for lab, n in zip(labels, ns)]
+    xmap = dict(zip(labels, x))
+    err = [s if s is not None and math.isfinite(s) else 0.0 for s in stds]
+    fig = go.Figure()
+    fig.add_trace(go.Bar(
+        x=x, y=means, name="Moyenne du groupe", showlegend=False,
+        marker=dict(color=[colors.get(lab, OTHER) for lab in labels], line=dict(width=0)),
+        error_y=dict(type="data", array=err, visible=True, color="#3d3d3d", thickness=1.5, width=8),
+        customdata=np.c_[err, ns],
+        hovertemplate="<b>Moyenne %{y:,.0f}</b> ± %{customdata[0]:,.0f}<br>n = %{customdata[1]} run(s)<extra></extra>",
+    ))
+    if points:
+        fig.add_trace(go.Scatter(
+            x=[xmap.get(p[0], p[0]) for p in points], y=[p[2] for p in points], mode="markers",
+            name="1 run (1 seed)",
+            marker=dict(size=9, color="#262626", opacity=0.75, line=dict(width=1.5, color="white")),
+            customdata=[p[1] for p in points],
+            hovertemplate="%{customdata} : %{y:,.0f}<extra></extra>",
+        ))
+    _ref_lines(fig, buy_and_hold, bh_x2)
+    vals = [v for v in [m + e for m, e in zip(means, err)] + [p[2] for p in points]
+            + [buy_and_hold or 0, bh_x2 or 0] if v is not None and math.isfinite(v)]
+    top = max(vals) if vals else 1.0
+    fig.update_yaxes(range=[0, top * 1.1], tickformat=",.0f", title_text="Valeur finale moyenne")
+    fig.update_xaxes(tickfont=dict(size=11))
+    fig.update_layout(bargap=0.45)
+    fig = _base(fig, height)
+    fig.update_layout(hovermode="closest")
+    return fig
+
+
+def gap_heatmap_figure(datasets: list[str], runs: list[str], z, height: int | None = None) -> tuple[go.Figure, float]:
+    """Carte de chaleur dataset × run de l'écart au buy & hold (en %). Échelle divergente
+    centrée sur 0, saturée à ± `sat` % (renvoyé) pour que les valeurs extrêmes n'écrasent
+    pas les autres ; les vraies valeurs sont écrites dans les cases."""
+    z = np.asarray(z, dtype=float)
+    finite = np.abs(z[np.isfinite(z)])
+    sat = float(max(10.0, np.percentile(finite, 90))) if finite.size else 10.0
+    sat = float(10 * math.ceil(sat / 10))
+    labels = [fmt.dataset_label(d) for d in datasets]
+    # texte des cases : 1 décimale sous 10 % (évite « -0 % »), entier au-delà
+    text = [[fmt.pct(v, 1 if abs(v) < 10 else 0, sign=True) if math.isfinite(v) else "" for v in row]
+            for row in z]
+    fig = go.Figure(go.Heatmap(
+        z=z, x=list(runs), y=labels, zmin=-sat, zmax=sat, colorscale=DIVERGING,
+        text=text, texttemplate="%{text}", textfont=dict(size=11), xgap=2, ygap=2,
+        colorbar=dict(title=dict(text="Écart vs<br>buy & hold", side="top"), ticksuffix=" %",
+                      thickness=12, len=0.9),
+        hovertemplate="<b>%{y}</b> · %{x}<br>Écart vs buy & hold : %{z:+.1f} %<extra></extra>",
+        hoverongaps=False,
+    ))
+    fig.update_yaxes(autorange="reversed")
+    fig.update_xaxes(tickangle=-30, side="bottom")
+    fig = _base(fig, height or (90 + 36 * max(1, len(labels))))
+    fig.update_layout(hovermode="closest")
+    return fig, sat

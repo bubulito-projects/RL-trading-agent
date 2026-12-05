@@ -3,13 +3,15 @@
 ``stan_sac.runs``, ``stan_sac.config`` et ``stan_sac.io_utils`` sont légers (ni torch, ni
 SB3, ni gym_trading_env) : l'app les importe directement. Ce module n'ajoute que ce qui
 est propre à l'interface (libellés et couleurs des états, état « Arrêt demandé »,
-résumé des runs pour les listes déroulantes, buy & hold par dataset lu dans le cache).
+résumé des runs pour les listes déroulantes, buy & hold par dataset lu dans le cache,
+renommage / corbeille, rappel « nom automatique »).
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -208,6 +210,42 @@ def tail_text(path: Path, max_lines: int = 80, max_bytes: int = 64_000) -> str:
     text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
     return "\n".join(text.split("\n")[-max_lines:]).strip("\n")
 
+
+
+AUTO_NAME_RE = re.compile(r"^(?:stan_sac|test)_\d{4}_\d{6}$")  # noms générés : stan_sac_MMJJ_HHMMSS
+TRASH_DIR = R.TRASH_DIR
+
+
+def is_auto_name(name: str) -> bool:
+    """True pour un nom de run automatique (stan_sac_1205_143000, test_1205_143000)."""
+    return bool(AUTO_NAME_RE.match(str(name or "").strip()))
+
+
+def validate_new_name(name: str, current: str | None = None) -> str | None:
+    """Message d'erreur (FR) pour un nouveau nom de run, None s'il est accepté."""
+    return R.validate_new_name(name, current)
+
+
+def rename_run(run_dir, new_name: str | None = None, notes: str | None = None,
+               sync_wandb: bool = True) -> dict:
+    """Renomme le run et/ou change sa note (voir stan_sac.runs.rename_run pour le dict renvoyé)."""
+    return R.rename_run(run_dir, new_name, notes, sync_wandb=sync_wandb)
+
+
+def trash_run(run_dir) -> dict:
+    """Déplace le run dans runs/_corbeille/ (voir stan_sac.runs.trash_run)."""
+    return R.trash_run(run_dir)
+
+
+def run_is_busy(status: dict | None) -> bool:
+    """True si un processus utilise encore le dossier du run (renommage / corbeille refusés),
+    y compris un run « Erreur » / « Terminé » dont le processus n'est pas encore fermé."""
+    return R.run_is_busy(status)
+
+
+def process_closing(status: dict | None) -> bool:
+    """True si le run est terminé (ou en erreur) mais que son processus n'est pas encore fermé."""
+    return R.process_closing(status)
 
 
 def typical_eval_seconds(data_glob: str, default: float) -> tuple[float, int]:
