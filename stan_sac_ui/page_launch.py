@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 
 import streamlit as st
 
+from stan_sac.config import REWARD_MODES
 from stan_sac_ui import backend as B
 from stan_sac_ui import fmt as F
 
@@ -34,6 +35,7 @@ def _form_values(d: dict) -> dict:
         "cfg_pos_min": float(lo),
         "cfg_pos_max": float(hi),
         "cfg_episode_len": int(d["episode_len"]),
+        "cfg_reward": str(d.get("reward") or "log_return"),
         "cfg_deadband": float(d["deadband"]),
         "cfg_trade_penalty": float(d["trade_penalty"]),
         "cfg_learning_rate": float(d["learning_rate"]),
@@ -129,6 +131,19 @@ with form_col:
                 key="cfg_episode_len", persist_state=PERSIST,
                 help="Chaque épisode d'entraînement est une période tirée au hasard dans un des 9 datasets. "
                      "720 h = 1 mois. Des épisodes courts et variés apprennent mieux qu'un seul long.")
+
+        with st.container(border=True):
+            st.markdown("##### :material/emoji_events: Récompense")
+            st.radio(
+                "Ce que l'agent cherche à maximiser", options=list(REWARD_MODES),
+                format_func=REWARD_MODES.get, key="cfg_reward", persist_state=PERSIST,
+                help="**Rendement du portefeuille** (notebook) : l'agent est récompensé quand son "
+                     "portefeuille gagne de l'argent. Rester en cash n'est jamais puni, même quand le "
+                     "marché monte (d'où un agent souvent trop prudent).  \n"
+                     "**Rendement par rapport au marché** : mon rendement moins celui de l'actif. Rester en "
+                     "cash pendant une hausse est puni, sortir avant une baisse est récompensé, être "
+                     "100 % investi rapporte ~0. L'agent apprend à battre le buy & hold. "
+                     "Le score officiel ne change pas (valeur finale du portefeuille).")
 
         with st.container(border=True):
             st.markdown("##### :material/savings: Limiter les frais")
@@ -280,6 +295,7 @@ values = {
     "position_range": (float(ss["cfg_pos_min"]), float(ss["cfg_pos_max"])),
     "episode_len": int(ss["cfg_episode_len"]),
     "reward_scale": float(ss["cfg_reward_scale"]),
+    "reward": str(ss["cfg_reward"]),
     "deadband": float(ss["cfg_deadband"]),
     "trade_penalty": float(ss["cfg_trade_penalty"]),
     "learning_rate": float(ss["cfg_learning_rate"]),
@@ -349,7 +365,7 @@ with side_col:
               "gamma": "gamma", "batch_size": "batch_size", "buffer_size": "buffer_size",
               "learning_starts": "learning_starts", "ent_coef": "ent_coef", "net_arch": "net_arch",
               "seed": "seed", "eval_every": "eval_every", "tau": "tau", "reward_scale": "reward_scale",
-              "torch_threads": "threads", "use_wandb": "WandB"}
+              "torch_threads": "threads", "use_wandb": "WandB", "reward": "récompense"}
 
     def _show(v):
         """Valeur à la française : 100 000, 0,1, 3e-4 ; listes avec « ; » si décimales."""
@@ -365,6 +381,8 @@ with side_col:
                 return F.num(v, 0)
             s = f"{v:.6g}"
             return s.replace("e-0", "e-") if "e" in s else s.replace(".", ",")
+        if v in REWARD_MODES:
+            return REWARD_MODES[v].lower()
         return str(v)
 
     for k, lab in labels.items():

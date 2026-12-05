@@ -11,6 +11,7 @@ entraînement (le lancement est simulé en remplaçant backend.launch).
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sys
@@ -98,10 +99,14 @@ def test_launch_flow():
         at.switch_page(LAUNCH).run(timeout=TIMEOUT)
         at.text_input(key="cfg_run_name").input(name).run(timeout=TIMEOUT)
         at.toggle(key="cfg_use_wandb").set_value(False).run(timeout=TIMEOUT)
+        at.radio(key="cfg_reward").set_value("excess_return").run(timeout=TIMEOUT)
+        assert "récompense" in texts(at), "le changement de récompense n'apparaît pas dans « Par rapport au notebook »"
         assert not at.button(key="btn_launch").disabled, texts(at)
         at.button(key="btn_launch").click().run(timeout=TIMEOUT)
         check_no_exception(at, "après lancement")
         assert (ROOT / "runs" / name / "config.json").exists(), "config.json non créé"
+        saved = json.loads((ROOT / "runs" / name / "config.json").read_text(encoding="utf-8"))
+        assert saved.get("reward") == "excess_return", saved.get("reward")
         txt = texts(at)
         assert "Suivi en direct" in txt, "pas de bascule vers la page de suivi"
         assert name in txt

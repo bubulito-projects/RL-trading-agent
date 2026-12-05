@@ -49,19 +49,40 @@ def get_datasets(cfg: TrainConfig) -> list[str]:
     return cfg.datasets()
 
 
+def _trade_cost(history, trade_penalty):
+    # Pénalité de trading : proportionnelle à la part du portefeuille échangée à ce pas
+    return trade_penalty * abs(history["position", -1] - history["position", -2])
+
+
 def reward_log_return(history, trade_penalty=0.005):
     # Rendement log du portefeuille sur la dernière heure ; la somme sur un épisode
     # vaut log(valeur finale / valeur initiale), donc maximiser la récompense
     # revient à maximiser la valeur finale.
     log_return = np.log(history["portfolio_valuation", -1] / history["portfolio_valuation", -2])
-    # Pénalité de trading : proportionnelle à la part du portefeuille échangée à ce pas
-    traded = abs(history["position", -1] - history["position", -2])
-    return log_return - trade_penalty * traded
+    return log_return - _trade_cost(history, trade_penalty)
 
 
-def make_reward_function(trade_penalty: float):
+def reward_excess_return(history, trade_penalty=0.005):
+    # Rendement du portefeuille MOINS celui de l'actif (le marché) sur la dernière heure.
+    # La somme sur un épisode vaut log(valeur finale / buy & hold final) :
+    # - rester en cash quand le marché monte est puni (on rate la hausse),
+    # - sortir avant une baisse est récompensé (on évite la chute),
+    # - être 100 % investi rapporte ~0 (on fait comme le marché).
+    # => l'agent apprend à BATTRE le buy & hold, pas seulement à gagner de l'argent.
+    log_return = np.log(history["portfolio_valuation", -1] / history["portfolio_valuation", -2])
+    market = np.log(history["data_close", -1] / history["data_close", -2])
+    return log_return - market - _trade_cost(history, trade_penalty)
+
+
+REWARD_FUNCTIONS = {
+    "log_return": reward_log_return,
+    "excess_return": reward_excess_return,
+}
+
+
+def make_reward_function(trade_penalty: float, reward: str = "log_return"):
     # functools.partial (et pas une lambda) pour rester picklable.
-    return functools.partial(reward_log_return, trade_penalty=trade_penalty)
+    return functools.partial(REWARD_FUNCTIONS[reward], trade_penalty=trade_penalty)
 
 
 class Deadband(gym.Wrapper):
@@ -146,7 +167,8 @@ class EpisodeRecorder(gym.Wrapper):
     `num_timesteps` de SB3 au moment de l'appel du callback de ce pas).
 
     Récompense : ce wrapper est SOUS ScaleReward, il voit donc la récompense BRUTE
-    (log-rendement - pénalité de trading). `reward_sum_raw` = somme brute ;
+    (récompense choisie par cfg.reward, pénalité de trading comprise, avant reward_scale).
+    `reward_sum_raw` = somme brute ;
     `reward_sum` = somme brute x reward_scale, c.-à-d. exactement la somme des
     récompenses vues par SAC (même échelle que `rollout/ep_rew_mean` du Monitor).
 
@@ -186,7 +208,7 @@ def env_params(cfg: TrainConfig) -> dict:
         trading_fees=TRADING_FEES,
         borrow_interest_rate=BORROW_INTEREST_RATE,
         position_range=tuple(cfg.position_range),
-        reward_function=make_reward_function(cfg.trade_penalty),
+        reward_function=make_reward_function(cfg.trade_penalty, cfg.reward),
         verbose=0,
     )
 

@@ -29,6 +29,11 @@ RUN_NAME_RE = re.compile(
     r"^(?!(?i:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$))"
     r"[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,98}[A-Za-z0-9_-])?$"
 )
+REWARD_MODES = {
+    # nom interne : libellé affiché dans l'app
+    "log_return": "Rendement du portefeuille",
+    "excess_return": "Rendement par rapport au marché",
+}
 RUN_NAME_RULES = ("lettres, chiffres, « _ », « - » ou « . » uniquement (1 à 100 caractères, sans espace, "
                   "sans point final, ni nom réservé de Windows comme CON ou NUL)")
 
@@ -45,6 +50,7 @@ class TrainConfig:
     position_range: tuple = (0.0, 1.0)   # (0, 1) = sans emprunt ; (0, 2) = levier x2
     episode_len: int = 24 * 30           # épisodes d'entraînement d'1 mois
     reward_scale: float = 100.0          # log-rendements horaires (~1e-3) trop petits pour le réseau
+    reward: str = "log_return"           # "log_return" ou "excess_return" (voir envs.py / REWARD_MODES)
     # --- Limiter les trades ---
     deadband: float = 0.10               # ignore les changements de position < deadband (0 = off)
     trade_penalty: float = 0.005         # pénalité / unité de position échangée (0 = off)
@@ -94,6 +100,7 @@ class TrainConfig:
         if isinstance(self.use_wandb, str):
             self.use_wandb = self.use_wandb.strip().lower() in ("1", "true", "yes", "oui")
         self.use_wandb = bool(self.use_wandb)
+        self.reward = str(self.reward).strip()
         self.wandb_entity = str(self.wandb_entity)
         self.wandb_project = str(self.wandb_project)
         self.data_glob = str(self.data_glob)
@@ -111,6 +118,8 @@ class TrainConfig:
             errors.append("position_range : la borne basse doit être < la borne haute.")
         if self.episode_len < 10:
             errors.append("episode_len doit être >= 10.")
+        if self.reward not in REWARD_MODES:
+            errors.append(f"reward inconnue : {self.reward!r} (choix : {', '.join(REWARD_MODES)}).")
         if self.deadband < 0:
             errors.append("deadband doit être >= 0.")
         if self.trade_penalty < 0:

@@ -260,7 +260,7 @@ class Trainer:
                 entity=cfg.wandb_entity, project=cfg.wandb_project, name=cfg.run_name,
                 tags=["sac", "stan"], notes=cfg.notes or None,
                 config=dict(algo="SAC", timesteps=cfg.timesteps, position_range=cfg.position_range,
-                            episode_len=cfg.episode_len, reward="log_return",
+                            episode_len=cfg.episode_len, reward=cfg.reward,
                             reward_scale=cfg.reward_scale, deadband=cfg.deadband,
                             trade_penalty=cfg.trade_penalty, seed=cfg.seed,
                             n_features=n_features, **cfg.sac_params()),

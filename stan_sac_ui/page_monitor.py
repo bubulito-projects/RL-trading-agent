@@ -458,7 +458,11 @@ def section_details(run_dir: Path, state: str, cfg: dict, status: dict | None) -
                 "les critiques jugent bonnes). **Critiques** : réseaux qui estiment la valeur d'une action "
                 "(leur perte doit rester stable, une explosion = instabilité). **Entropie** : niveau "
                 "d'exploration réglé automatiquement par SAC (il baisse quand l'agent devient sûr de lui). "
-                "**Récompense** : somme des log-rendements (× reward_scale) moins la pénalité de trading.")
+                + ("**Récompense** : somme des rendements du portefeuille MOINS ceux du marché (× reward_scale), "
+                   "moins la pénalité de trading ; elle est > 0 quand l'agent bat le buy & hold."
+                   if (cfg or {}).get("reward") == "excess_return" else
+                   "**Récompense** : somme des log-rendements du portefeuille (× reward_scale) moins la "
+                   "pénalité de trading."))
 
     log_open = state in ("error", "crashed")
     with st.expander("Journal du processus (train.log)", expanded=log_open, icon=":material/terminal:"):
