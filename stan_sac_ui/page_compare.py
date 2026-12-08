@@ -1,5 +1,6 @@
 """Page « Comparer les runs » : tableau de tous les runs, groupes de seeds (moyenne ± écart-type),
-graphiques et réglages qui diffèrent. Tous les calculs sont dans compare_data.py."""
+graphiques et réglages qui diffèrent. Les runs avec test hors échantillon sont montrés à part, en
+bas de page (leur score porte sur la partie test). Tous les calculs sont dans compare_data.py."""
 
 from __future__ import annotations
 
@@ -39,7 +40,8 @@ with st.container(horizontal=True, vertical_alignment="bottom"):
               help="Relit les dossiers runs/ (nouveaux runs, run qui vient de finir…).")
 st.caption("Compare les **évaluations finales** des runs (modèle retenu, joué sur chaque dataset complet). "
            "Le score d'un run est la valeur finale moyenne du portefeuille (départ = 1 000) ; on le compare au "
-           "buy & hold, qui reste investi à 100 % du début à la fin.")
+           "buy & hold, qui reste investi à 100 % du début à la fin. Les runs avec test hors échantillon ont "
+           "leur propre section, en bas de page.")
 
 records = CD.load_records(state_fn=B.effective_state,
                           state_labels={k: v[0] for k, v in B.STATE_INFO.items()})
@@ -48,9 +50,13 @@ if not records:
             "Ses résultats apparaîtront ici à la fin de son évaluation finale.", icon=":material/info:")
     st.stop()
 
-with_result = [r for r in records if CD.has_result(r)]
+# Runs avec test hors échantillon : score sur la partie test, jamais mélangé au score officiel
+holdout_records = [r for r in records if CD.is_holdout(r)]
+main_records = [r for r in records if not CD.is_holdout(r)]
+with_result = [r for r in main_records if CD.has_result(r)]
+holdout_with_result = [r for r in holdout_records if CD.has_result(r)]
 by_name = {r["name"]: r for r in records}
-datasets = CD.all_datasets(with_result)
+datasets = CD.all_datasets(with_result + holdout_with_result)
 
 # =========================================================================== réglages
 with st.container(border=True):
@@ -106,9 +112,131 @@ if datasets and n_inc == 0:
     st.error("Tous les datasets sont exclus : il ne reste rien pour calculer une moyenne.", icon=":material/error:")
     st.stop()
 
+# =========================================================================== test hors échantillon
+def _holdout_section() -> None:
+    """Runs avec test hors échantillon : à part, comparés entre eux et à leur buy & hold (appelée à
+    la fin de la page, ou juste avant un st.stop() qui sauterait la suite)."""
+    if not holdout_records:
+        return
+    st.subheader("Test hors échantillon", divider="gray")
+    st.caption("Runs qui ont gardé la fin des données pour un test : les 9 datasets sont coupés à une même date ; "
+               "entraînés (et leur meilleur modèle choisi) sur les heures d'avant, puis joués **une seule fois** sur "
+               "les heures d'après, jamais vues. Leurs scores portent sur une période plus courte et plus récente : "
+               "ils se comparent entre eux et à leur buy & hold, **pas au score officiel**. La question : l'avance "
+               "sur le buy & hold vue à l'entraînement tient-elle sur des données inconnues ? Attention : choisir "
+               "ses réglages en regardant ces scores de test les « use » (ils deviennent un peu optimistes) ; "
+               "s'en servir surtout pour mesurer, pas pour choisir.")
+    if not holdout_with_result:
+        st.info("Aucun run avec test n'a encore fini son évaluation finale.", icon=":material/info:")
+        return
+    df_h = CD.holdout_table(holdout_with_result, excluded, n_datasets=n_inc)
+    beaten_h = next(c for c in df_h.columns if c.startswith("Test : datasets battus"))
+    st.dataframe(
+        _round(df_h, {"Test : agent": 0, "Test : buy & hold": 0, "Test : écart vs B&H (%)": 1,
+                      "Entraînement : agent": 0, "Entraînement : buy & hold": 0,
+                      "Entraînement : écart vs B&H (%)": 1, "Écart test − entraînement (points)": 1,
+                      "Part test (%)": 0}),
+        hide_index=True, key="cmp_table_holdout", placeholder=PLACEHOLDER,
+        column_config={
+            "Run": st.column_config.TextColumn("Run", pinned=True),
+            "Lancé le": st.column_config.DatetimeColumn("Lancé le", format="DD/MM/YYYY HH:mm"),
+            "Notes": st.column_config.TextColumn("Notes", width="medium"),
+            "Test : agent": st.column_config.NumberColumn(
+                format=NUM, help="Valeur finale moyenne du portefeuille sur la partie test (départ = 1 000)."),
+            "Test : buy & hold": st.column_config.NumberColumn(format=NUM, help="Même moyenne pour le buy & hold, "
+                                                                               "sur la même période."),
+            "Test : écart vs B&H (%)": st.column_config.NumberColumn(
+                format=NUM, help="(agent / buy & hold − 1) × 100 sur la partie test, jamais vue."),
+            beaten_h: st.column_config.NumberColumn(format=NUM, help="Datasets où l'agent finit au-dessus du "
+                                                                     "buy & hold sur la partie test."),
+            "Entraînement : agent": st.column_config.NumberColumn(
+                format=NUM, help="Le même modèle sur la partie entraînement (déjà vue)."),
+            "Entraînement : buy & hold": st.column_config.NumberColumn(format=NUM),
+            "Entraînement : écart vs B&H (%)": st.column_config.NumberColumn(format=NUM),
+            "Écart test − entraînement (points)": st.column_config.NumberColumn(
+                format=NUM, help="Écart vs B&H en test moins écart vs B&H à l'entraînement. Très négatif = "
+                                 "l'avance de l'agent ne tient pas sur des données inconnues."),
+            "Part test (%)": st.column_config.NumberColumn(format=NUM, help="Part de chaque dataset gardée "
+                                                                           "pour le test (les heures les "
+                                                                           "plus récentes)."),
+            "Seed": st.column_config.NumberColumn(format=NUM),
+            "Pas d'entraînement": st.column_config.NumberColumn(format=NUM),
+        },
+    )
+    _download(df_h, "Télécharger le tableau des runs avec test (CSV)", "comparaison_test_hors_echantillon.csv",
+              "cmp_dl_holdout")
+
+    options_h = [r["name"] for r in holdout_with_result]
+    default_h = CD.default_selection(holdout_with_result)
+
+    def _cur(n: str) -> str:
+        return renamed.get(n, n) if n not in options_h else n
+
+    if "cmp_runs_holdout" in st.session_state:
+        sel_h = [n for n in dict.fromkeys(_cur(n) for n in st.session_state["cmp_runs_holdout"]) if n in options_h]
+        known_h = {_cur(n) for n in st.session_state.get("cmp_known_holdout") or []}
+        sel_h += [n for n in default_h if n not in known_h and n not in sel_h]
+        st.session_state["cmp_runs_holdout"] = sel_h
+    else:
+        st.session_state["cmp_runs_holdout"] = default_h
+    st.session_state["cmp_known_holdout"] = default_h
+    st.multiselect("Runs avec test à comparer", options_h, key="cmp_runs_holdout", persist_state="session",
+                   placeholder="Choisis un ou plusieurs runs avec test",
+                   help="Par défaut : les runs avec test terminés, sauf les runs de test (nom qui commence par "
+                        "« test_ » ou « ui_test_ »).")
+    sel_recs = [r for r in holdout_with_result if r["name"] in (st.session_state.get("cmp_runs_holdout") or [])]
+    if not sel_recs:
+        st.info("Sélectionne au moins un run avec test pour voir les groupes et les graphiques.",
+                icon=":material/info:")
+        return
+
+    groups_h = CD.make_groups(sel_recs)
+    df_hg = CD.holdout_groups_table(groups_h, excluded)
+    st.markdown("**Groupes de seeds (runs avec test)**")
+    hg_display = _round(df_hg, {"Test : écart moyen vs B&H (%)": 1, "Entraînement : écart moyen vs B&H (%)": 1})
+    hg_display["Battent le B&H en test"] = [f"{int(b)} / {int(n)}" for b, n in
+                                            zip(df_hg["Battent le B&H en test"], df_hg["Runs"])]
+    st.dataframe(
+        hg_display, hide_index=True, key="cmp_table_holdout_groups", placeholder=PLACEHOLDER,
+        column_order=["Groupe", "Runs", "Test : moyenne ± écart-type", "Test : écart moyen vs B&H (%)",
+                      "Entraînement : écart moyen vs B&H (%)", "Battent le B&H en test", "Seeds", "Noms des runs"],
+        column_config={
+            "Groupe": st.column_config.TextColumn("Groupe", pinned=True, width="large"),
+            "Runs": st.column_config.NumberColumn("Runs", format=NUM),
+            "Test : écart moyen vs B&H (%)": st.column_config.NumberColumn(format=NUM),
+            "Entraînement : écart moyen vs B&H (%)": st.column_config.NumberColumn(format=NUM),
+        },
+    )
+    _download(df_hg, "Télécharger les groupes avec test (CSV)", "comparaison_test_groupes.csv", "cmp_dl_holdout_groups")
+
+    m_test = {r["name"]: CD.run_metrics(r, excluded) for r in sel_recs}
+    m_train = {r["name"]: CD.run_metrics(CD.train_record(r), excluded) for r in sel_recs}
+    order_h = sorted(m_test, key=lambda n: -m_test[n]["gap_pct"] if not math.isnan(m_test[n]["gap_pct"]) else 0)
+    st.plotly_chart(
+        C.train_test_gap_figure(order_h, [m_train[n]["gap_pct"] for n in order_h],
+                                [m_test[n]["gap_pct"] for n in order_h]),
+        key="cmp_fig_holdout", config=C.PLOTLY_CONFIG)
+    st.caption("Pour chaque run, écart au buy & hold sur la partie entraînement (gris, données déjà vues) et sur "
+               f"la partie test (bleu, jamais vue). Moyennes {scope}.")
+    mat_h = CD.gap_matrix([by_name[n] for n in order_h], excluded)
+    if not mat_h.empty:
+        mat_h = mat_h[[n for n in order_h if n in mat_h.columns]]
+        fig_h, sat_h = C.gap_heatmap_figure(list(mat_h.index), list(mat_h.columns), mat_h.to_numpy(dtype=float))
+        st.plotly_chart(fig_h, key="cmp_fig_holdout_heatmap", config=C.PLOTLY_CONFIG)
+        st.caption("Écart au buy & hold sur la partie test de chaque dataset, en % (bleu = l'agent fait mieux, "
+                   f"rouge = moins bien ; couleurs saturées au-delà de ± {F.num(sat_h)} %).")
+
+
+scope = f"sur {n_inc} datasets" + (f" (sans {', '.join(F.dataset_label(d) for d in excluded)})" if excluded else "")
+
 # =========================================================================== 1. tous les runs
 st.subheader("Tous les runs", divider="gray")
-df_runs = CD.runs_table(records, excluded, n_datasets=n_inc)
+if not main_records:
+    st.info("Aucun run classique (évalué sur tout l'historique) : seulement des runs avec test hors échantillon, "
+            "plus bas.", icon=":material/info:")
+    _holdout_section()
+    st.stop()
+df_runs = CD.runs_table(main_records, excluded, n_datasets=n_inc)
 beaten_col = next(c for c in df_runs.columns if c.startswith("Datasets battus"))
 st.dataframe(
     _round(df_runs, {"Score final": 0, "Buy & hold": 0, "Écart vs B&H (%)": 1,
@@ -140,12 +268,16 @@ st.caption("Clique sur un en-tête de colonne pour trier. Les runs sans évaluat
 _download(df_runs, "Télécharger le tableau des runs (CSV)", "comparaison_runs.csv", "cmp_dl_runs")
 
 if not with_result:
-    st.info("Aucun run n'a encore d'évaluation finale : rien à comparer pour l'instant.", icon=":material/info:")
+    st.info("Aucun run classique (évalué sur tout l'historique) n'a encore d'évaluation finale"
+            + (" ; les runs avec test hors échantillon sont plus bas." if holdout_with_result
+               else " : rien à comparer pour l'instant."), icon=":material/info:")
+    _holdout_section()
     st.stop()
 
 selected = [by_name[n] for n in st.session_state.get("cmp_runs") or [] if n in by_name]
 if not selected:
     st.info("Sélectionne au moins un run dans « Runs à comparer » (en haut de la page).", icon=":material/info:")
+    _holdout_section()
     st.stop()
 
 # =========================================================================== 2. groupes de seeds
@@ -159,7 +291,6 @@ bh_ref = float(np.mean(bh_vals)) if bh_vals else None
 lever = [r for r in selected if CD.position_max(r) >= 2]
 bh_x2_vals = [metrics[r["name"]]["bh_x2"] for r in lever if not math.isnan(metrics[r["name"]]["bh_x2"])]
 bh_x2 = float(np.mean(bh_x2_vals)) if bh_x2_vals else None
-scope = f"sur {n_inc} datasets" + (f" (sans {', '.join(F.dataset_label(d) for d in excluded)})" if excluded else "")
 
 st.subheader("Groupes de seeds", divider="gray")
 st.caption("Un groupe = des runs dont **tous les réglages sont identiques sauf la seed** (on ignore aussi le nom, "
@@ -249,3 +380,5 @@ else:
     else:
         st.caption("Seuls les réglages qui ne sont pas identiques pour tous les runs sélectionnés.")
         st.dataframe(diff, key="cmp_table_diff")
+
+_holdout_section()

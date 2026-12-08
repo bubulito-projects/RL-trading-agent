@@ -15,6 +15,11 @@ pour chaque groupe moyenne ± écart-type. La fréquence des évaluations interm
 finale pourrait retenir. Un run arrêté avant la fin n'est groupé qu'avec des runs arrêtés
 au même nombre de pas (jamais avec des runs allés au bout).
 
+Runs avec test hors échantillon (config « holdout » > 0) : leur final_eval.json porte sur la
+partie test (les heures les plus récentes, jamais vues) et, dans « train », sur la partie
+entraînement. Leurs scores ne sont pas comparables au score officiel (tout l'historique) :
+la page les montre à part (``is_holdout``, ``holdout_table``, ``holdout_groups_table``).
+
 Tests : .venv\\Scripts\\python tests_ui\\test_compare.py
 """
 
@@ -66,6 +71,7 @@ SETTING_LABELS = {
     "net_arch": "Architecture du réseau",
     "data_glob": "Datasets (data_glob)",
     "eval_every": "Évaluation tous les (pas)",
+    "holdout": "Part gardée pour le test",
     "torch_threads": "Threads torch",
     "use_wandb": "Suivi WandB",
     "wandb_entity": "WandB : entité",
@@ -89,6 +95,7 @@ LABEL_TEMPLATES = {
     "net_arch": "réseau {}",
     "data_glob": "données {}",
     "eval_every": "éval. tous les {} pas",   # 0 : « sans éval. intermédiaire » (voir _label_part)
+    "holdout": "test {}",                    # 0 : « sans test » (voir _label_part)
 }
 
 
@@ -141,6 +148,9 @@ def setting_text(key: str, value: Any) -> str:
     if key == "deadband":
         v = _num(value)
         return F.num(v, 2) if v is not None else str(value)
+    if key == "holdout":
+        v = _num(value)
+        return F.pct(100 * v, 0) if v else "non"
     if key == "net_arch" and isinstance(value, (list, tuple)):
         return " × ".join(str(int(n)) if _num(n) is not None else str(n) for n in value)
     if isinstance(value, bool):
@@ -299,6 +309,106 @@ def run_metrics(rec: dict, excluded: Iterable[str] = ()) -> dict:
     return out
 
 
+# =========================================================================== test hors échantillon
+def holdout_of(rec: dict) -> float:
+    """Part de chaque dataset gardée pour le test (0.0 = run classique)."""
+    v = _num(rec["config"].get("holdout"))
+    return v if v and 0 < v < 1 else 0.0
+
+
+def is_holdout(rec: dict) -> bool:
+    """True pour un run avec test hors échantillon : son résultat porte sur la partie test et
+    ne doit jamais être mélangé aux scores sur tout l'historique."""
+    final = rec.get("final")
+    return holdout_of(rec) > 0 or (isinstance(final, dict) and final.get("eval_part") == "test")
+
+
+def _test_start_day(rec: dict) -> str:
+    """Date de début de la période test (« 26/05/2025 »), lue dans final_eval.json."""
+    final = rec.get("final")
+    start = final.get("test_start") if isinstance(final, dict) else None
+    return F.day(str(start)) if start else "—"
+
+
+def train_record(rec: dict) -> dict:
+    """Le même run vu sur sa partie entraînement (final_eval["train"]) : pour run_metrics."""
+    final = rec.get("final")
+    train = final.get("train") if isinstance(final, dict) else None
+    return {**rec, "final": train if isinstance(train, dict) else None}
+
+
+def holdout_table(records: list[dict], excluded: Iterable[str] = (), n_datasets: int | None = None) -> pd.DataFrame:
+    """Runs avec test : score et écart au buy & hold sur la partie test (jamais vue) et sur la
+    partie entraînement, pour voir ce que l'agent garde sur des données inconnues."""
+    excluded = list(excluded)
+    if n_datasets is None:
+        n_datasets = len([d for d in all_datasets(records) if d not in set(excluded)])
+    rows = []
+    for rec in records:
+        c = rec["config"]
+        test = run_metrics(rec, excluded)
+        train = run_metrics(train_record(rec), excluded)
+        started = rec.get("started_at")
+        if isinstance(started, datetime) and started.tzinfo is not None:
+            started = started.astimezone().replace(tzinfo=None)
+        drop = (test["gap_pct"] - train["gap_pct"]
+                if not (math.isnan(test["gap_pct"]) or math.isnan(train["gap_pct"])) else float("nan"))
+        rows.append({
+            "Run": rec["name"],
+            "État": rec["state_label"],
+            "Test : agent": test["score"],
+            "Test : buy & hold": test["bh"],
+            "Test : écart vs B&H (%)": test["gap_pct"],
+            f"Test : datasets battus (/{n_datasets})": test["n_beaten"],
+            "Entraînement : agent": train["score"],
+            "Entraînement : buy & hold": train["bh"],
+            "Entraînement : écart vs B&H (%)": train["gap_pct"],
+            "Écart test − entraînement (points)": drop,
+            "Test à partir du": _test_start_day(rec),
+            "Part test (%)": 100 * holdout_of(rec),
+            "Récompense": reward_label(c.get("reward")),
+            "Positions": positions_text(c.get("position_range")),
+            "Seed": _nan(c.get("seed")),
+            "Pas d'entraînement": _nan(c.get("timesteps")),
+            "Lancé le": started,
+            "Notes": rec["notes"],
+        })
+    df = pd.DataFrame(rows)
+    if not df.empty:
+        df["Lancé le"] = pd.to_datetime(df["Lancé le"], errors="coerce")
+    return df
+
+
+def holdout_groups_table(groups: list[dict], excluded: Iterable[str] = ()) -> pd.DataFrame:
+    """Groupes de seeds de runs avec test : moyenne ± écart-type du score test, écart moyen au
+    buy & hold en test et à l'entraînement (du meilleur au moins bon écart en test)."""
+    rows = []
+    for g in groups:
+        s = group_stats(g, excluded)
+        train_gaps = [run_metrics(train_record(r), excluded)["gap_pct"] for r in g["records"]]
+        test_gaps = [run_metrics(r, excluded)["gap_pct"] for r in g["records"]]
+        mean_txt = F.num(s["mean"]) if s["n"] else "—"
+        if s["n"] > 1:
+            mean_txt += f" ± {F.num(s['std'])}"
+        rows.append({
+            "Groupe": s["label"],
+            "Runs": s["n"],
+            "Test : moyenne ± écart-type": mean_txt,
+            "Test : moyenne": s["mean"],
+            "Test : buy & hold": s["bh"],
+            "Test : écart moyen vs B&H (%)": _mean(test_gaps),
+            "Entraînement : écart moyen vs B&H (%)": _mean(train_gaps),
+            "Battent le B&H en test": s["n_beats"],
+            "Seeds": ", ".join(setting_text("seed", x) for x in s["seeds"]),
+            "Noms des runs": ", ".join(s["runs"]),
+        })
+    df = pd.DataFrame(rows)
+    if not df.empty:
+        df = df.sort_values("Test : écart moyen vs B&H (%)", ascending=False, na_position="last",
+                            kind="stable").reset_index(drop=True)
+    return df
+
+
 def position_max(rec: dict) -> float:
     try:
         return float(list(rec["config"].get("position_range") or (0, 1))[1])
@@ -377,6 +487,8 @@ def _label_part(key: str, value: Any) -> str:
     """Morceau de libellé de groupe pour un réglage qui varie, ex. « pénalité 0,01 »."""
     if key == "eval_every" and _num(value) == 0:
         return "sans éval. intermédiaire"
+    if key == "holdout" and not _num(value):
+        return "sans test"
     return LABEL_TEMPLATES.get(key, key + " {}").format(setting_text(key, value))
 
 

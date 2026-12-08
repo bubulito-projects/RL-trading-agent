@@ -345,9 +345,19 @@ def list_runs() -> list[dict]:
             "episodes": st.get("episodes"),
             "message": st.get("message"),
             "notes": cfg.get("notes", ""),
+            "holdout": _holdout(cfg),  # > 0 : score final = score sur la partie test
         })
     out.sort(key=_sort_key, reverse=True)
     return out
+
+
+def _holdout(cfg) -> float:
+    """Part gardée pour le test d'après une config (0.0 si absente ou illisible)."""
+    try:
+        h = float((cfg or {}).get("holdout") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return h if 0 < h < 1 else 0.0
 
 
 def read_run(run_dir) -> dict:
@@ -371,10 +381,12 @@ def read_run(run_dir) -> dict:
 
 def typical_eval_seconds(data_glob: str = "data/*.pkl", default: float = 180.0,
                          last_n: int = 20) -> tuple[float, int]:
-    """Durée typique d'une évaluation complète (tous les datasets de `data_glob`) :
-    médiane des `duration_s` des evals.jsonl des runs existants qui utilisent les mêmes
-    datasets (les `last_n` dernières de chaque run). Renvoie (secondes, nb de mesures),
-    ou (default, 0) s'il n'y a encore aucune mesure."""
+    """Durée typique d'une évaluation complète (tous les datasets de `data_glob`, sur tout
+    l'historique) : médiane des `duration_s` des evals.jsonl des runs existants qui utilisent
+    les mêmes datasets (les `last_n` dernières de chaque run). Une évaluation faite sur la
+    seule partie entraînement d'un run avec test (holdout) est ramenée à tout l'historique
+    (`duration_full_s`, écrit par train.py). Renvoie (secondes, nb de mesures), ou (default, 0)
+    s'il n'y a encore aucune mesure."""
     durations: list[float] = []
     if RUNS_DIR.exists():
         for path in RUNS_DIR.glob("*/evals.jsonl"):
@@ -383,8 +395,15 @@ def typical_eval_seconds(data_glob: str = "data/*.pkl", default: float = 180.0,
             cfg = read_json(path.parent / "config.json")
             if not isinstance(cfg, dict) or cfg.get("data_glob", "data/*.pkl") != data_glob:
                 continue
+            holdout = _holdout(cfg)
             for row in read_jsonl(path)[-last_n:]:
-                v = row.get("duration_s") if isinstance(row, dict) else None
+                if not isinstance(row, dict):
+                    continue
+                v = row.get("duration_full_s")
+                if not isinstance(v, (int, float)):
+                    v = row.get("duration_s")
+                    if row.get("part") == "train" and holdout > 0:
+                        continue  # partie entraînement sans durée ramenée : on ne sait pas la convertir
                 if isinstance(v, (int, float)) and v > 0:
                     durations.append(float(v))
     if not durations:

@@ -36,6 +36,10 @@ REWARD_MODES = {
 }
 RUN_NAME_RULES = ("lettres, chiffres, « _ », « - » ou « . » uniquement (1 à 100 caractères, sans espace, "
                   "sans point final, ni nom réservé de Windows comme CON ou NUL)")
+# Test hors échantillon : part (la plus récente) de chaque dataset gardée pour le test
+HOLDOUT_MIN = 0.1   # en dessous, ETH (qui s'arrête fin août 2025) n'aurait presque plus d'heures de test
+HOLDOUT_MAX = 0.5
+HOLDOUT_DEFAULT = 0.2  # valeur proposée dans l'app quand on active le test
 
 
 def default_run_name() -> str:
@@ -65,6 +69,11 @@ class TrainConfig:
     net_arch: list = field(default_factory=lambda: [64, 64])
     seed: int = 0
     eval_every: int = 50_000             # éval sur les 9 datasets tous les N pas (0 = jamais)
+    # Test hors échantillon : toutes les heures à partir d'une date T commune aux 9 datasets
+    # (T choisie pour garder en moyenne `holdout` de chaque dataset, ex. 0.2 = 20 %) ne servent
+    # jamais à l'entraînement ni au choix du modèle ; elles ne sont jouées qu'une fois, à la fin.
+    # 0 = désactivé (protocole du sujet : tout l'historique). Voir stan_sac/holdout.py.
+    holdout: float = 0.0
     torch_threads: int = 4
     # --- Suivi WandB ---
     use_wandb: bool = True
@@ -84,7 +93,7 @@ class TrainConfig:
         for name in ("timesteps", "episode_len", "buffer_size", "learning_starts", "batch_size",
                      "seed", "eval_every", "torch_threads"):
             setattr(self, name, int(getattr(self, name)))
-        for name in ("reward_scale", "deadband", "trade_penalty", "learning_rate", "tau", "gamma"):
+        for name in ("reward_scale", "deadband", "trade_penalty", "learning_rate", "tau", "gamma", "holdout"):
             setattr(self, name, float(getattr(self, name)))
         lo, hi = self.position_range
         self.position_range = (float(lo), float(hi))
@@ -140,10 +149,18 @@ class TrainConfig:
             errors.append("net_arch doit être une liste d'entiers > 0, ex. [64, 64].")
         if self.eval_every < 0:
             errors.append("eval_every doit être >= 0 (0 = jamais).")
+        holdout_ok = self.holdout == 0 or HOLDOUT_MIN <= self.holdout <= HOLDOUT_MAX
+        if not holdout_ok:
+            errors.append(f"holdout doit valoir 0 (pas de test) ou être entre {HOLDOUT_MIN:g} et {HOLDOUT_MAX:g} "
+                          f"({HOLDOUT_MIN * 100:.0f} à {HOLDOUT_MAX * 100:.0f} % des données gardées pour le test).")
         if self.torch_threads <= 0:
             errors.append("torch_threads doit être > 0.")
         if not self.datasets():
             errors.append(f"Aucun dataset trouvé avec data_glob = {self.data_glob!r}.")
+        elif holdout_ok and self.episode_len >= 10:
+            # durée d'un épisode vs longueur des données (partie entraînement si test), part de test
+            from .holdout import check
+            errors.extend(check(self.datasets(), self.holdout, self.episode_len))
         return errors
 
     # ------------------------------------------------------------------
@@ -155,6 +172,20 @@ class TrainConfig:
     def datasets(self) -> list[str]:
         """Chemins des datasets, triés (même ordre que DATASETS dans le notebook)."""
         return sorted(glob.glob(self.data_glob_abs()))
+
+    def test_start(self):
+        """Date T (pandas.Timestamp) du début de la période test, commune à tous les datasets
+        (None sans test). Calculée à partir des données (mise en cache), voir holdout.py."""
+        if not self.holdout > 0:
+            return None
+        from .holdout import cutoff_date
+        return cutoff_date(self.datasets(), self.holdout)
+
+    def selection_part(self) -> str:
+        """Données sur lesquelles on évalue PENDANT l'entraînement et on choisit le modèle
+        (model / model_best) : tout l'historique, ou seulement la partie entraînement quand
+        une partie test est gardée (le test ne doit jamais servir à choisir)."""
+        return "train" if self.holdout > 0 else "full"
 
     def sac_params(self) -> dict:
         """Paramètres passés à SAC(...) (comme SAC_PARAMS dans le notebook)."""

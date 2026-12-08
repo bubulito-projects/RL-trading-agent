@@ -57,8 +57,26 @@ def _run_label(r: dict) -> str:
     label = B.STATE_INFO.get(r["state"], B.STATE_INFO["unknown"])[0]
     extra = ""
     if not B.is_active(r["state"]) and _num(r.get("score")) is not None:
-        extra = f" · score {F.num(_num(r['score']))}"
+        what = "score test" if (_num(r.get("holdout")) or 0) > 0 else "score"
+        extra = f" · {what} {F.num(_num(r['score']))}"
     return f"{r['name']}  —  {label}{extra}"
+
+
+def _holdout_pct(cfg: dict) -> str:
+    """« 20 % » pour un run qui garde en moyenne 20 % de chaque dataset pour le test."""
+    return F.pct(100 * B.holdout_of(cfg), 0)
+
+
+def _test_start_txt(cfg: dict, *sources) -> str:
+    """Date de début de la période test (« 26/05/2025 »), lue dans final_eval / status si
+    possible, sinon recalculée depuis les données."""
+    for src in sources:
+        if isinstance(src, dict) and src.get("test_start"):
+            d = F.day(str(src["test_start"]))
+            if d != "—":
+                return d
+    t = B.test_start(cfg)
+    return t.strftime("%d/%m/%Y") if t is not None else "?"
 
 
 def _age_text(seconds) -> str:
@@ -116,6 +134,10 @@ def section_status(name: str, run_dir: Path, status: dict | None, state: str, cf
         kind = kinds.get(ev.get("kind"), "Évaluation")
         if ev.get("model"):
             kind += f" ({ev['model']})"
+        elif ev.get("part"):
+            kind += f" ({ev['part']})"
+        elif ev.get("kind") == "intermediate" and B.holdout_of(cfg) > 0:
+            kind += " (partie entraînement)"
         done, total = int(_num(ev.get("done")) or 0), int(_num(ev.get("total")))
         last = F.dataset_label(ev.get("dataset") or "")
         st.progress(min(1.0, done / total),
@@ -126,6 +148,15 @@ def section_status(name: str, run_dir: Path, status: dict | None, state: str, cf
         st.caption("Entraînement fini : évaluation finale sur les 9 datasets (≈ 3 à 10 min).")
     elif state == "baseline":
         st.caption("Calcul du buy & hold de référence (une seule fois, ensuite il est en cache).")
+
+    if B.holdout_of(cfg) > 0:
+        date = _test_start_txt(cfg, status)
+        st.info(f"**Run avec test hors échantillon.** Toutes les heures à partir du **{date}** (en moyenne "
+                f"{_holdout_pct(cfg)} de chaque dataset) sont mises de côté, pour les 9 actifs : l'agent "
+                "s'entraîne, est évalué et son meilleur modèle est choisi uniquement sur les heures d'avant "
+                "(partie entraînement). Le modèle retenu est joué **une seule fois**, à la fin, sur la période "
+                "test, qu'il n'a jamais vue. Son score est celui de la période test : il n'est pas comparable au "
+                "score officiel (tout l'historique).", icon=":material/science:")
 
     for w in status.get("warnings") or []:
         st.warning(str(w), icon=":material/warning:")
@@ -174,28 +205,47 @@ def section_problems(name: str, run_dir: Path, status: dict | None, state: str) 
 def section_kpis(status: dict | None, evals: list[dict], episodes: list[dict], final: dict | None,
                  cfg: dict) -> float:
     status = status or {}
-    bh = _num(status.get("buy_and_hold")) or _num((final or {}).get("buy_and_hold")) or B.BUY_AND_HOLD_REF
+    holdout = B.holdout_of(cfg) > 0
+    final_train = (final or {}).get("train")
+    final_train = final_train if isinstance(final_train, dict) else {}
+    if holdout:
+        # évaluations intermédiaires sur la partie entraînement, score final sur la partie test
+        bh = _num(status.get("buy_and_hold")) or _num(final_train.get("buy_and_hold"))
+        bh_final = _num((final or {}).get("buy_and_hold")) or _num(status.get("buy_and_hold_test"))
+    else:
+        bh = _num(status.get("buy_and_hold")) or _num((final or {}).get("buy_and_hold")) or B.BUY_AND_HOLD_REF
+        bh_final = bh
     scores = [_num(e.get("score")) for e in evals if _num(e.get("score")) is not None]
     last = _num(status.get("last_eval_score")) or (scores[-1] if scores else None)
     best = _num(status.get("best_eval_score")) or (max(scores) if scores else None)
     n_ep = int(_num(status.get("episodes")) or len(episodes))
+    part = " (entraînement)" if holdout else ""
+    part_help = (f" Run avec test : calculé seulement sur la partie entraînement (heures avant le "
+                 f"{_test_start_txt(cfg, status, final)})." if holdout else "")
 
     cols = st.columns(5)
-    cols[0].metric("Dernière évaluation", F.num(last), _delta_vs(last, bh, "vs buy & hold"), border=True,
+    cols[0].metric(f"Dernière éval.{part}" if holdout else "Dernière évaluation", F.num(last),
+                   _delta_vs(last, bh, "vs buy & hold"), border=True,
                    help="Valeur finale moyenne du portefeuille sur les 9 datasets parcourus en entier "
-                        "(départ 1 000). C'est le score officiel du projet.")
-    cols[1].metric("Meilleure évaluation", F.num(best), _delta_vs(best, bh, "vs buy & hold"), border=True,
-                   help="Meilleur score vu pendant les évaluations intermédiaires (sauvegardé dans model_best.zip).")
-    cols[2].metric("Buy & hold", F.num(bh, 2), border=True,
+                        "(départ 1 000)." + (part_help or " C'est le score officiel du projet."))
+    cols[1].metric(f"Meilleure éval.{part}" if holdout else "Meilleure évaluation", F.num(best),
+                   _delta_vs(best, bh, "vs buy & hold"), border=True,
+                   help="Meilleur score vu pendant les évaluations intermédiaires (sauvegardé dans "
+                        "model_best.zip)." + part_help)
+    cols[2].metric(f"Buy & hold{part}", F.num(bh, 2), border=True,
                    help="Score obtenu en restant investi à 100 % du début à la fin de chaque dataset. "
-                        "C'est la barre à battre.")
+                        "C'est la barre à battre." + part_help)
     cols[3].metric("Épisodes", F.num(n_ep), border=True,
                    help=f"Nombre d'épisodes d'entraînement terminés (un épisode = {_ep_txt(cfg)} tiré "
-                        "au hasard dans un des 9 datasets).")
+                        "au hasard dans un des 9 datasets" + (", partie entraînement" if holdout else "") + ").")
     if final and _num(final.get("score")) is not None:
         score = _num(final["score"])
-        cols[4].metric("Score final", F.num(score), _delta_vs(score, bh, "vs buy & hold"), border=True,
-                       help=f"Score retenu (modèle « {final.get('model', 'model')} ») après l'évaluation finale.")
+        cols[4].metric("Score test" if holdout else "Score final", F.num(score),
+                       _delta_vs(score, bh_final, "vs buy & hold"), border=True,
+                       help=(f"Modèle retenu (« {final.get('model', 'model')} ») joué une seule fois sur la "
+                             f"période test (à partir du {_test_start_txt(cfg, final, status)}), jamais vue, "
+                             "comparé au buy & hold sur la même période." if holdout else
+                             f"Score retenu (modèle « {final.get('model', 'model')} ») après l'évaluation finale."))
     else:
         recent = episodes[-20:]
         vals = [_num(e.get("final_valuation")) for e in recent]
@@ -211,43 +261,28 @@ def section_kpis(status: dict | None, evals: list[dict], episodes: list[dict], f
     return bh
 
 
-def section_final(final: dict, bh_ref: float) -> None:
-    st.subheader("Résultat final", divider="gray")
-    score = _num(final.get("score"))
-    bh = _num(final.get("buy_and_hold")) or bh_ref
-    model = final.get("model") or "model"
-    if score is not None and bh:
-        rel = 100 * (score / bh - 1)
-        txt = (f"**Score retenu : {F.num(score, 2)}** (modèle « {model} ») — {F.pct(rel, 1, sign=True)} "
-               f"par rapport au buy & hold ({F.num(bh, 2)}).")
-        if score > bh:
-            st.success(txt + " L'agent fait **mieux** que le buy & hold.", icon=":material/trending_up:")
-        else:
-            st.warning(txt + " L'agent fait **moins bien** que le buy & hold.", icon=":material/trending_down:")
-    extra = []
-    if _num(final.get("score_model")) is not None:
-        extra.append(f"modèle de fin : {F.num(_num(final['score_model']))}")
-    if _num(final.get("score_model_best")) is not None:
-        extra.append(f"meilleur checkpoint : {F.num(_num(final['score_model_best']))}")
-    if _num(final.get("train_minutes")) is not None:
-        extra.append(f"entraînement : {F.duration(_num(final['train_minutes']) * 60)}")
-    if extra:
-        st.caption(" · ".join(extra))
-    st.page_link(REPLAY_PAGE, label="Voir ce modèle jouer sur un dataset complet", icon=":material/replay:")
-
-    rows = final.get("per_dataset") or []
+def _rows_df(rows) -> pd.DataFrame:
+    """final_eval["per_dataset"] (ou ["train"]["per_dataset"]) -> DataFrame propre."""
     if isinstance(rows, dict):  # tolérance : {dataset: {...}}
         rows = [dict(v, dataset=k) for k, v in rows.items() if isinstance(v, dict)]
-    df = pd.DataFrame([r for r in rows if isinstance(r, dict)])
+    df = pd.DataFrame([r for r in rows or [] if isinstance(r, dict)])
     if df.empty or "portfolio_valuation" not in df:
-        return
+        return pd.DataFrame()
     if "dataset" not in df:
         df["dataset"] = [f"dataset {i + 1}" for i in range(len(df))]
     for col in ("portfolio_valuation", "buy_and_hold", "market_return_%", "mean_position", "trades_%"):
         df[col] = pd.to_numeric(df[col], errors="coerce") if col in df else np.nan
     if "bankrupt" not in df:
         df["bankrupt"] = False
+    return df
 
+
+def _period(start, end) -> str:
+    return f"{F.day(start)} → {F.day(end)}" if start and end else "—"
+
+
+def _final_table(df: pd.DataFrame, chart_key: str, show_period: bool = False) -> None:
+    """Tableau par dataset (agent, buy & hold, écart...) + barres, pour une évaluation finale."""
     table = pd.DataFrame({
         "Dataset": df["dataset"].map(F.dataset_label),
         "Agent": df["portfolio_valuation"],
@@ -258,6 +293,9 @@ def section_final(final: dict, bh_ref: float) -> None:
         "Heures avec trade": df["trades_%"],
         "Faillite": df["bankrupt"].map(lambda b: "oui" if bool(b) else "non"),
     })
+    if show_period:  # juste après le dataset : sinon cachée à droite du tableau
+        table.insert(1, "Période", [_period(s, e) for s, e in zip(df.get("start", [None] * len(df)),
+                                                                 df.get("end", [None] * len(df)))])
     mean = {
         "Dataset": "Moyenne (score)",
         "Agent": table["Agent"].mean(),
@@ -267,6 +305,8 @@ def section_final(final: dict, bh_ref: float) -> None:
         "Heures avec trade": table["Heures avec trade"].mean(),
         "Faillite": f"{int((table['Faillite'] == 'oui').sum())} / {len(table)}",
     }
+    if show_period:
+        mean["Période"] = ""
     mean["Écart vs B&H"] = 100 * (mean["Agent"] / mean["Buy & hold"] - 1) if mean["Buy & hold"] else np.nan
     table = pd.concat([table, pd.DataFrame([mean])], ignore_index=True)
 
@@ -301,12 +341,85 @@ def section_final(final: dict, bh_ref: float) -> None:
                          "Écart vs B&H": st.column_config.Column(help="(agent / buy & hold − 1) en %"),
                          "Marché": st.column_config.Column(help="Variation du prix de l'actif sur toute la période"),
                          "Heures avec trade": st.column_config.Column(help="Part des heures où l'agent a changé de position"),
+                         "Période": st.column_config.Column(help="Dates jouées (première et dernière heure)"),
                      })
     with c2:
         has_bh = df["buy_and_hold"].notna().any()
         fig = C.per_dataset_figure(df["dataset"].tolist(), df["portfolio_valuation"].tolist(),
                                    df["buy_and_hold"].tolist() if has_bh else None, height=380)
-        st.plotly_chart(fig, key="final_bars", config=C.PLOTLY_CONFIG)
+        st.plotly_chart(fig, key=chart_key, config=C.PLOTLY_CONFIG)
+
+
+def _gap(score, bh):
+    return 100 * (score / bh - 1) if score is not None and bh else None
+
+
+def section_final(final: dict, bh_ref: float, cfg: dict | None = None) -> None:
+    holdout = B.holdout_of(cfg) > 0 or final.get("eval_part") == "test"
+    st.subheader("Résultat final" + (" : test hors échantillon" if holdout else ""), divider="gray")
+    score = _num(final.get("score"))
+    bh = _num(final.get("buy_and_hold")) or (None if holdout else bh_ref)
+    model = final.get("model") or "model"
+    if score is not None and bh:
+        rel = _gap(score, bh)
+        if holdout:
+            txt = (f"**Score sur la période test (à partir du {_test_start_txt(cfg or {}, final)}, jamais vue) : "
+                   f"{F.num(score, 2)}** (modèle « {model} ») — {F.pct(rel, 1, sign=True)} par rapport au buy & "
+                   f"hold sur la même période ({F.num(bh, 2)}).")
+        else:
+            txt = (f"**Score retenu : {F.num(score, 2)}** (modèle « {model} ») — {F.pct(rel, 1, sign=True)} "
+                   f"par rapport au buy & hold ({F.num(bh, 2)}).")
+        if score > bh:
+            st.success(txt + " L'agent fait **mieux** que le buy & hold.", icon=":material/trending_up:")
+        else:
+            st.warning(txt + " L'agent fait **moins bien** que le buy & hold.", icon=":material/trending_down:")
+
+    train = final.get("train") if isinstance(final.get("train"), dict) else None
+    if holdout and train:
+        t_score, t_bh = _num(train.get("score")), _num(train.get("buy_and_hold"))
+        g_train, g_test = _gap(t_score, t_bh), _gap(score, bh)
+        lines = [f"Même modèle sur la **partie entraînement** (déjà vue) : {F.num(t_score, 2)} contre "
+                 f"{F.num(t_bh, 2)} pour le buy & hold ({F.pct(g_train, 1, sign=True)})."]
+        if g_train is not None and g_test is not None:
+            lines.append(f"Écart au buy & hold : **{F.pct(g_train, 1, sign=True)} à l'entraînement → "
+                         f"{F.pct(g_test, 1, sign=True)} en test**.")
+            if g_test > 0 and g_train > 0:
+                lines.append("L'agent bat le buy & hold à l'entraînement **et** sur des données qu'il n'a "
+                             "jamais vues.")
+            elif g_test > 0:
+                lines.append("L'agent bat le buy & hold en test, mais pas sur la partie entraînement : la "
+                             "période test a sans doute mieux convenu à sa stratégie.")
+            elif g_train > 0:
+                lines.append("L'agent bat le buy & hold sur les données vues à l'entraînement mais pas sur le "
+                             "test : une partie de sa performance vient de l'historique appris (sur-apprentissage), "
+                             "ou la période test est plus difficile pour sa stratégie.")
+            else:
+                lines.append("L'agent ne bat le buy & hold ni à l'entraînement ni en test.")
+        st.markdown("  \n".join(lines))
+
+    extra = []
+    sel = " (partie entraînement)" if holdout else ""
+    if _num(final.get("score_model")) is not None:
+        extra.append(f"modèle de fin{sel} : {F.num(_num(final['score_model']))}")
+    if _num(final.get("score_model_best")) is not None:
+        extra.append(f"meilleur checkpoint{sel} : {F.num(_num(final['score_model_best']))}")
+    if _num(final.get("train_minutes")) is not None:
+        extra.append(f"entraînement : {F.duration(_num(final['train_minutes']) * 60)}")
+    if extra:
+        st.caption(" · ".join(extra) + (" — le modèle est choisi sur la partie entraînement, jamais sur le test."
+                                        if holdout and len(extra) > 1 else ""))
+    st.page_link(REPLAY_PAGE, label="Voir ce modèle jouer sur un dataset" + (" (partie test)" if holdout else " complet"),
+                 icon=":material/replay:")
+
+    df = _rows_df(final.get("per_dataset"))
+    if df.empty:
+        return
+    _final_table(df, "final_bars", show_period=holdout)
+    if holdout and train:
+        df_train = _rows_df(train.get("per_dataset"))
+        if not df_train.empty:
+            with st.expander("Détail sur la partie entraînement (données déjà vues)", icon=":material/history:"):
+                _final_table(df_train, "final_bars_train", show_period=True)
 
 
 def _valid_episode(ep) -> bool:
@@ -411,18 +524,25 @@ def section_training(status: dict | None, state: str, cfg: dict, episodes: list[
                        f"d'un épisode ({_ep_txt(cfg)}). Si la courbe bleue passe au-dessus de la grise, l'agent "
                        "bat le marché sur ces périodes.")
     with c2:
-        st.markdown("**Évaluations sur les 9 datasets**")
+        holdout = B.holdout_of(cfg) > 0
+        st.markdown("**Évaluations sur les 9 datasets" + (" (partie entraînement)**" if holdout else "**"))
         fig = C.evals_figure(evals, bh)
         eval_every = int(_num(cfg.get("eval_every")) or 0)
         if fig is not None:
             st.plotly_chart(fig, key="evals_chart", config=C.PLOTLY_CONFIG)
-            st.caption("Score officiel (moyenne des 9 datasets parcourus en entier, sans exploration) "
-                       "à chaque évaluation intermédiaire. ★ = meilleur modèle, gardé dans model_best.zip.")
+            if holdout:
+                st.caption("Moyenne des 9 datasets joués sur leur **partie entraînement** seulement (sans "
+                           f"exploration), à chaque évaluation intermédiaire. ★ = meilleur modèle, gardé dans "
+                           f"model_best.zip. La période test (à partir du {_test_start_txt(cfg, status)}) n'est "
+                           "jamais utilisée ici : elle ne sert qu'une fois, à la fin.")
+            else:
+                st.caption("Score officiel (moyenne des 9 datasets parcourus en entier, sans exploration) "
+                           "à chaque évaluation intermédiaire. ★ = meilleur modèle, gardé dans model_best.zip.")
             last = evals[-1]
             per = last.get("per_dataset") if isinstance(last.get("per_dataset"), dict) else {}
             if per:
                 with st.expander(f"Détail de la dernière évaluation (pas {F.steps(_num(last.get('step')))})"):
-                    bh_per = B.bh_per_dataset(cfg)
+                    bh_per = B.bh_per_dataset(cfg, B.eval_part_of(cfg))
                     trades = last.get("trades_pct") if isinstance(last.get("trades_pct"), dict) else {}
                     df = pd.DataFrame({
                         "Dataset": [F.dataset_label(k) for k in per],
@@ -495,7 +615,7 @@ def render_run(name: str, run_dir: Path, status: dict | None, state: str) -> Non
     section_problems(name, run_dir, status, state)
     bh = section_kpis(status, evals, episodes, final, cfg)
     if final and state not in ("training", "evaluating", "starting", "baseline"):
-        section_final(final, bh)
+        section_final(final, bh, cfg)
     section_agent(run_dir, state, cfg, status)
     section_training(status, state, cfg, episodes, evals, bh)
     section_details(run_dir, state, cfg, status)

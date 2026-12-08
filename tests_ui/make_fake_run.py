@@ -219,6 +219,42 @@ def final_eval(rng, best: float | None) -> dict:
             "model": "model_best" if best is not None else "model", "per_dataset": rows}
 
 
+def final_eval_holdout(rng, best: float | None, holdout: float) -> dict:
+    """Évaluation finale d'un run avec test hors échantillon (format de stan_sac/train.py) :
+    per_dataset = partie test, "train" = partie entraînement (où l'agent fait un peu mieux)."""
+    def rows(frac: float, skill: tuple[float, float], start: str, end: str) -> list[dict]:
+        out = []
+        for name, (_, bh_full) in DATASETS.items():
+            bh = float(1000 * (bh_full / 1000) ** frac)  # buy & hold sur cette partie seulement
+            out.append({
+                "dataset": name,
+                "portfolio_valuation": float(bh * (skill[0] + skill[1] * rng.random())),
+                "market_return_%": float(100 * (bh / 1000 - 1)),
+                "bankrupt": False,
+                "mean_position": float(rng.uniform(0.4, 0.95)),
+                "trades_%": float(rng.uniform(0.3, 4.0)),
+                "buy_and_hold": bh,
+                "start": start,
+                "end": end,
+            })
+        return out
+
+    test = rows(holdout, (0.9, 0.2), "2025-05-26T14:00:00", "2025-11-20T20:30:00")
+    train = rows(1 - holdout, (1.0, 0.3), "2023-11-29T10:00:00", "2025-05-26T13:00:00")
+
+    def mean(rs, k):
+        return float(np.mean([r[k] for r in rs]))
+
+    score, bh = mean(test, "portfolio_valuation"), mean(test, "buy_and_hold")
+    t_score, t_bh = mean(train, "portfolio_valuation"), mean(train, "buy_and_hold")
+    return {"score": score, "buy_and_hold": bh, "model": "model_best" if best is not None else "model",
+            "per_dataset": test, "eval_part": "test", "holdout": holdout, "test_start": "2025-05-26T14:00:00",
+            "selection_part": "train",
+            "score_model": t_score, "score_model_best": best, "beats_buy_and_hold": score > bh,
+            "train": {"score": t_score, "buy_and_hold": t_bh, "beats_buy_and_hold": t_score > t_bh,
+                      "per_dataset": train}}
+
+
 def train_log_lines(metrics: list[dict]) -> str:
     out = []
     for m in metrics[-6:]:
@@ -265,7 +301,7 @@ def status_dict(state: str, *, pid: int, step: int, timesteps: int, started: dat
 
 def make_fake_run(name: str = "fake_demo", state: str = "training", step: int | None = None,
                   timesteps: int = 100_000, pid: int | None = None, root: Path = ROOT,
-                  seed: int = 0) -> Path:
+                  seed: int = 0, holdout: float = 0.0) -> Path:
     """Crée runs/<name>/ dans l'état demandé (remplace un éventuel run du même nom)."""
     rng = np.random.default_rng(seed)
     run_dir = Path(root) / "runs" / name
@@ -274,6 +310,8 @@ def make_fake_run(name: str = "fake_demo", state: str = "training", step: int | 
     run_dir.mkdir(parents=True)
 
     cfg = dict(DEFAULT_CONFIG, run_name=name, timesteps=timesteps)
+    if holdout:
+        cfg["holdout"] = float(holdout)
     write_json(run_dir / "config.json", cfg)
 
     if step is None:
@@ -318,6 +356,8 @@ def make_fake_run(name: str = "fake_demo", state: str = "training", step: int | 
     for m in metrics:
         append_jsonl(run_dir / "metrics.jsonl", m)
     for e in evals:
+        if holdout:
+            e["part"] = "train"  # évaluations intermédiaires sur la partie entraînement seulement
         append_jsonl(run_dir / "evals.jsonl", e)
     if detail is not None:
         write_json(run_dir / "last_episode.json", detail)
@@ -337,7 +377,7 @@ def make_fake_run(name: str = "fake_demo", state: str = "training", step: int | 
     }
     if state in ("finished", "stopped"):
         best = max((e["score"] for e in evals), default=None)
-        final = final_eval(rng, best)
+        final = final_eval_holdout(rng, best, holdout) if holdout else final_eval(rng, best)
         write_json(run_dir / "final_eval.json", final)
         (run_dir / "model.zip").write_bytes(b"fake")
     traceback = None
@@ -349,12 +389,17 @@ def make_fake_run(name: str = "fake_demo", state: str = "training", step: int | 
     if state == "crashed":
         updated = datetime.now() - timedelta(minutes=5)
     file_state = "training" if state == "crashed" else state
-    write_json(run_dir / "status.json", status_dict(
+    status = status_dict(
         file_state, pid=pid, step=step, timesteps=timesteps, started=started,
         episodes=len(episodes), evals=evals, final=final, message=messages[state],
         error=error, updated=updated, traceback=traceback,
         eval_progress={"kind": "intermediate", "done": 4, "total": 9, "dataset": NAMES[3]}
-        if state == "evaluating" else None))
+        if state == "evaluating" else None)
+    if holdout:
+        status.update(eval_part="train", test_start="2025-05-26T14:00:00",
+                      buy_and_hold=(final or {}).get("train", {}).get("buy_and_hold"),
+                      buy_and_hold_test=(final or {}).get("buy_and_hold"))
+    write_json(run_dir / "status.json", status)
     return run_dir
 
 
@@ -437,6 +482,8 @@ def main() -> None:
                             "finished", "stopped", "error", "crashed"])
     p.add_argument("--step", type=int, default=None)
     p.add_argument("--timesteps", type=int, default=100_000)
+    p.add_argument("--holdout", type=float, default=0.0,
+                   help="part gardée pour le test hors échantillon (ex. 0.2) ; 0 = run classique")
     p.add_argument("--pid", type=int, default=None,
                    help="pid écrit dans status.json (défaut : celui du shell parent, pour rester « vivant »)")
     p.add_argument("--live", action="store_true", help="simule un run qui avance (Ctrl+C pour quitter)")
@@ -451,7 +498,7 @@ def main() -> None:
         live(a.name, a.timesteps, a.speed)
         return
     pid = a.pid if a.pid is not None else os.getppid()
-    run_dir = make_fake_run(a.name, a.state, a.step, a.timesteps, pid=pid)
+    run_dir = make_fake_run(a.name, a.state, a.step, a.timesteps, pid=pid, holdout=a.holdout)
     print(f"Faux run créé : {run_dir} (état {a.state}). Le heartbeat est frais pendant ~30 s.")
 
 

@@ -263,11 +263,13 @@ def evals_figure(evals: list[dict], buy_and_hold: float, height: int = 430) -> g
     fig.add_trace(go.Scatter(x=[best["step"]], y=[best["score"]], mode="markers", name="Meilleur",
                              marker=dict(symbol="star", size=16, color=AGENT, line=dict(width=1.5, color="white")),
                              hovertemplate="%{y:,.0f}<extra>Meilleur</extra>"))
-    fig.add_hline(y=buy_and_hold, line=dict(color=MARKET, width=1.6, dash="dash"),
-                  annotation_text=f"Buy & hold {fmt.num(buy_and_hold)}", annotation_position="top left",
-                  annotation_font=dict(color=MARKET, size=11))
-    lo = min(df["score"].min(), buy_and_hold)
-    hi = max(df["score"].max(), buy_and_hold)
+    has_bh = buy_and_hold is not None and math.isfinite(buy_and_hold)
+    if has_bh:
+        fig.add_hline(y=buy_and_hold, line=dict(color=MARKET, width=1.6, dash="dash"),
+                      annotation_text=f"Buy & hold {fmt.num(buy_and_hold)}", annotation_position="top left",
+                      annotation_font=dict(color=MARKET, size=11))
+    lo = min(df["score"].min(), buy_and_hold) if has_bh else df["score"].min()
+    hi = max(df["score"].max(), buy_and_hold) if has_bh else df["score"].max()
     pad = max(50.0, 0.08 * (hi - lo))
     fig.update_yaxes(range=[lo - pad, hi + pad], tickformat=",.0f",
                      title_text="Valeur finale moyenne")
@@ -423,6 +425,30 @@ def compare_groups_figure(labels: list[str], means: list[float], stds: list[floa
     fig.update_xaxes(tickfont=dict(size=11))
     fig.update_layout(bargap=0.45)
     fig = _base(fig, height)
+    fig.update_layout(hovermode="closest")
+    return fig
+
+
+def train_test_gap_figure(runs: list[str], train_gaps: list[float], test_gaps: list[float],
+                          height: int = 420) -> go.Figure:
+    """Runs avec test hors échantillon : écart au buy & hold (%) sur la partie entraînement
+    (déjà vue) et sur la partie test (jamais vue), côte à côte pour chaque run."""
+    fig = go.Figure()
+    for name, vals, color in (("Partie entraînement (déjà vue)", train_gaps, MARKET),
+                              ("Partie test (jamais vue)", test_gaps, AGENT)):
+        fig.add_trace(go.Bar(
+            x=list(runs), y=list(vals), name=name, marker=dict(color=color, line=dict(width=0)),
+            texttemplate="%{y:+.1f} %", textposition="outside", cliponaxis=False, textfont=dict(size=11),
+            hovertemplate="<b>%{x}</b><br>Écart vs buy & hold : %{y:+.1f} %<extra>" + name + "</extra>",
+        ))
+    fig.add_hline(y=0, line=dict(color=REF, width=1.2))
+    vals = [v for v in list(train_gaps) + list(test_gaps) if v is not None and math.isfinite(v)]
+    lo, hi = (min(vals + [0.0]), max(vals + [0.0])) if vals else (-10.0, 10.0)
+    pad = max(5.0, 0.15 * (hi - lo))
+    fig.update_yaxes(range=[lo - pad, hi + pad], ticksuffix=" %", title_text="Écart vs buy & hold")
+    fig.update_xaxes(categoryorder="array", categoryarray=list(runs), tickangle=-30)
+    fig.update_layout(barmode="group", bargap=0.3, bargroupgap=0.08)
+    fig = _base(fig, height, legend_bottom=True, bottom=120)
     fig.update_layout(hovermode="closest")
     return fig
 

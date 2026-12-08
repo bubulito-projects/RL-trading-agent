@@ -23,6 +23,12 @@ Un STOP posé pendant l'évaluation finale n'a plus d'effet (le run finit en "fi
 Déroulé des états : starting -> baseline -> training (<-> evaluating) -> final_eval
 -> finished | stopped ; toute exception -> error (avec traceback dans status.json).
 
+Test hors échantillon (cfg.holdout > 0) : l'entraînement, les évaluations intermédiaires et le
+choix entre model et model_best n'utilisent que la partie « train » (heures avant la date de
+coupe T, commune aux 9 datasets, voir holdout.py) ; le modèle retenu est ensuite joué UNE fois
+sur la partie « test » (heures à partir de T, jamais vues). final_eval.json : score / buy_and_hold / per_dataset = test,
+"train" = mêmes champs sur la partie entraînement. Sans holdout, rien ne change.
+
 Les imports lourds (torch, SB3, gym_trading_env) sont faits APRÈS le démarrage du
 heartbeat, pour que l'app voie tout de suite que le process est vivant.
 """
@@ -116,7 +122,10 @@ class StatusWriter:
             "episodes": 0,
             "last_eval_score": None,
             "best_eval_score": None,
-            "buy_and_hold": None,
+            "buy_and_hold": None,      # sur la partie des évaluations intermédiaires (eval_part)
+            "buy_and_hold_test": None,  # sur la partie test (run avec holdout > 0)
+            "eval_part": None,         # "full" ou "train" (holdout > 0) : données des évaluations
+            "test_start": None,        # date de coupe T (run avec holdout > 0)
             "final_score": None,
             "message": "Démarrage…",
             "error": None,
@@ -188,6 +197,7 @@ class Trainer:
         self.wandb_run = None
         self.eval_duration_est: float | None = None
         self.has_best = False
+        self._weights = None  # (sélection, test) : voir part_weights
         self.stop_requested = False
         self.episodes = 0
 
@@ -216,6 +226,20 @@ class Trainer:
         except Exception as e:  # ne doit jamais empêcher le run de démarrer
             print(f"[STOP] vérification impossible : {e}", flush=True)
 
+    def part_weights(self) -> tuple[float, float]:
+        """Durée d'une évaluation sur la partie de sélection et sur la partie test, en
+        fraction d'une évaluation sur tout l'historique : (1, 0) sans holdout."""
+        if self.cfg is None or not self.cfg.holdout > 0:
+            return 1.0, 0.0
+        if self._weights is None:
+            try:
+                from .holdout import test_weight
+                w = test_weight(self.cfg.datasets(), self.cfg.holdout)
+            except Exception:  # noqa: BLE001  (estimation de durée seulement)
+                w = self.cfg.holdout
+            self._weights = (1.0 - w, w)
+        return self._weights
+
     def estimate_eta(self, step: int, fps: float) -> float | None:
         """Temps restant estimé jusqu'à la fin du run : entraînement restant
         + évaluations intermédiaires restantes + évaluation finale."""
@@ -223,11 +247,12 @@ class Trainer:
         if not fps or fps <= 0 or not math.isfinite(fps):
             return None
         remaining = max(cfg.timesteps - step, 0) / fps
-        ev = self.eval_duration_est or DEFAULT_EVAL_SECONDS
+        ev = self.eval_duration_est or DEFAULT_EVAL_SECONDS  # évaluation sur tout l'historique
+        w_sel, w_test = self.part_weights()
         n_evals = (cfg.timesteps // cfg.eval_every - step // cfg.eval_every) if cfg.eval_every else 0
         will_have_best = self.has_best or (cfg.eval_every > 0 and cfg.timesteps >= cfg.eval_every)
-        final = ev * (2 if will_have_best else 1)
-        return float(remaining + max(n_evals, 0) * ev + final)
+        final = ev * (w_sel * (2 if will_have_best else 1) + w_test)
+        return float(remaining + max(n_evals, 0) * ev * w_sel + final)
 
     # ------------------------------------------------------- épisodes d'entraînement
     def on_episode(self, summary: dict, series: dict) -> None:
@@ -258,11 +283,12 @@ class Trainer:
             import wandb
             run = wandb.init(
                 entity=cfg.wandb_entity, project=cfg.wandb_project, name=cfg.run_name,
-                tags=["sac", "stan"], notes=cfg.notes or None,
+                notes=cfg.notes or None,
+                tags=["sac", "stan"] + (["holdout"] if cfg.holdout > 0 else []),
                 config=dict(algo="SAC", timesteps=cfg.timesteps, position_range=cfg.position_range,
                             episode_len=cfg.episode_len, reward=cfg.reward,
                             reward_scale=cfg.reward_scale, deadband=cfg.deadband,
-                            trade_penalty=cfg.trade_penalty, seed=cfg.seed,
+                            trade_penalty=cfg.trade_penalty, seed=cfg.seed, holdout=cfg.holdout,
                             n_features=n_features, **cfg.sac_params()),
                 settings=wandb.Settings(console="off", init_timeout=120),
             )
@@ -323,7 +349,16 @@ class Trainer:
         errors = cfg.validate()
         if errors:
             raise ValueError("Config invalide : " + " ; ".join(errors))
-        self.status.update(timesteps=cfg.timesteps, write=True)
+        holdout = cfg.holdout > 0
+        sel_part = cfg.selection_part()  # "full", ou "train" si une partie test est gardée
+        sel_txt = " (partie entraînement)" if holdout else ""
+        w_sel, w_test = self.part_weights()
+        test_start = cfg.test_start()  # None sans test ; lit les données (quelques secondes)
+        test_start_iso = test_start.strftime("%Y-%m-%dT%H:%M:%S") if test_start is not None else None
+        if holdout:
+            print(f"Test hors échantillon : heures à partir du {test_start:%d/%m/%Y %H:%M} gardées pour le test",
+                  flush=True)
+        self.status.update(timesteps=cfg.timesteps, eval_part=sel_part, test_start=test_start_iso, write=True)
         n_datasets = len(cfg.datasets())
         # durée d'une évaluation pour l'ETA, avant la 1re mesure de ce run : celle des runs précédents
         from .runs import typical_eval_seconds
@@ -355,21 +390,32 @@ class Trainer:
 
         # ============================ 1. Baseline buy & hold ============================
         self.status.update(state="baseline")
-        self.status.update(eval_progress={"kind": "buy_and_hold", "done": 0, "total": n_datasets,
-                                          "dataset": None})
-        self.message("Buy & hold : calcul (ou lecture du cache)…", write=True)
-        t0 = time.time()
 
-        def bh_progress(done, total, name):
-            self.status.update(eval_progress={"kind": "buy_and_hold", "done": done, "total": total,
-                                              "dataset": name})
-            self.message(f"Buy & hold : {done}/{total} datasets ({name})")
+        def compute_bh(part: str, label: str):
+            """Buy & hold sur la partie `part` (cache si possible) ; label pour l'affichage."""
+            self.status.update(eval_progress={"kind": "buy_and_hold", "part": label or None, "done": 0,
+                                              "total": n_datasets, "dataset": None})
+            self.message(f"Buy & hold{label and ' (' + label + ')'} : calcul (ou lecture du cache)…",
+                         write=True)
+            t0 = time.time()
 
-        res_bh = buy_and_hold(cfg, progress=bh_progress)
-        bh_score = float(res_bh["portfolio_valuation"].mean())
-        dt = time.time() - t0
-        print(f"Buy & hold : {bh_score:.2f} ({dt:.0f} s)", flush=True)
+            def bh_progress(done, total, name):
+                self.status.update(eval_progress={"kind": "buy_and_hold", "part": label or None,
+                                                  "done": done, "total": total, "dataset": name})
+                self.message(f"Buy & hold{label and ' (' + label + ')'} : {done}/{total} datasets ({name})")
+
+            res = buy_and_hold(cfg, progress=bh_progress, part=part)
+            score = float(res["portfolio_valuation"].mean())
+            print(f"Buy & hold{label and ' (' + label + ')'} : {score:.2f} ({time.time() - t0:.0f} s)",
+                  flush=True)
+            return res, score
+
+        res_bh, bh_score = compute_bh(sel_part, "partie entraînement" if holdout else "")
         self.status.update(buy_and_hold=bh_score, eval_progress=None, write=True)
+        res_bh_test, bh_test = None, None
+        if holdout:
+            res_bh_test, bh_test = compute_bh("test", "partie test")
+            self.status.update(buy_and_hold_test=bh_test, eval_progress=None, write=True)
 
         # ============================ 2. Entraînement SAC ==============================
         self.message("Création de l'environnement et du modèle SAC…")
@@ -471,19 +517,19 @@ class Trainer:
                 trainer.status.update(state="evaluating", step=n,
                                       eval_progress={"kind": "intermediate", "done": 0,
                                                      "total": n_datasets, "dataset": None})
-                trainer.message(f"Évaluation intermédiaire ({_fmt_int(n)} pas)…", write=True)
+                trainer.message(f"Évaluation intermédiaire{sel_txt} ({_fmt_int(n)} pas)…", write=True)
                 t0 = time.time()
 
                 def progress(done, total, name):
                     trainer.status.update(eval_progress={"kind": "intermediate", "done": done,
                                                          "total": total, "dataset": name})
-                    trainer.message(f"Évaluation intermédiaire ({_fmt_int(n)} pas) : "
+                    trainer.message(f"Évaluation intermédiaire{sel_txt} ({_fmt_int(n)} pas) : "
                                     f"{done}/{total} datasets ({name})")
                     if trainer.stop_file_exists():
                         raise EvalAborted()
 
                 try:
-                    res = evaluate(model_policy(self.model), cfg, progress=progress)
+                    res = evaluate(model_policy(self.model), cfg, progress=progress, part=sel_part)
                 except EvalAborted:
                     print(f"[{n} pas] Évaluation intermédiaire interrompue (STOP).", flush=True)
                     trainer.status.update(state="training", eval_progress=None)
@@ -492,29 +538,34 @@ class Trainer:
                 dur = time.time() - t0
                 score = float(res["portfolio_valuation"].mean())
                 self.history.append((n, score))
-                print(f"[{n} pas] portfolio_valuation moyen = {score:.2f} ({dur:.0f} s)", flush=True)
+                print(f"[{n} pas] portfolio_valuation moyen{sel_txt} = {score:.2f} ({dur:.0f} s)", flush=True)
                 append_jsonl(trainer.path("evals"), {
                     "step": n,
                     "score": score,
+                    "part": sel_part,  # "full" ou "train" : jamais la partie test
                     "per_dataset": res["portfolio_valuation"].to_dict(),
                     "trades_pct": res["trades_%"].to_dict(),
                     "mean_position": res["mean_position"].to_dict(),
                     "duration_s": dur,
+                    "duration_full_s": dur / w_sel,  # ramenée à une évaluation sur tout l'historique
                     "time": now_iso(),
                 })
-                trainer.wandb_log({"eval/portfolio_valuation_mean": score}, step=n)
+                # clé WandB distincte pour un run avec test : son score ne porte que sur la partie
+                # entraînement, il ne doit pas se mélanger aux scores sur tout l'historique
+                key = "eval_train_part" if holdout else "eval"
+                trainer.wandb_log({f"{key}/portfolio_valuation_mean": score}, step=n)
                 if score > self.best:
                     self.best = score
                     self.model.save(str(trainer.path("model_best")))
                     trainer.has_best = True
-                trainer.eval_duration_est = dur
+                trainer.eval_duration_est = dur / w_sel  # ramenée à une évaluation sur tout l'historique
                 # la durée de l'éval ne doit pas compter dans le calcul des pas/s
                 self._samples.clear()
                 self._samples.append((time.monotonic(), n))
                 trainer.status.update(state="training", last_eval_score=score,
                                       best_eval_score=float(self.best), eval_progress=None)
                 trainer.message(f"Entraînement : {_fmt_int(n)} / {_fmt_int(cfg.timesteps)} pas "
-                                f"(dernière éval : {score:.2f})", write=True)
+                                f"(dernière éval{sel_txt} : {score:.2f})", write=True)
                 return True
 
         callback = TradingCallback(cfg.eval_every)
@@ -530,7 +581,11 @@ class Trainer:
         # ============================ 3. Évaluation finale =============================
         self.status.update(state="final_eval")
         has_best = self.has_best  # checkpoint sauvegardé par CE run (pas un fichier d'une tentative précédente)
-        n_evals = 2 if has_best else 1
+        # Évaluations à faire et leur durée relative (fraction d'une évaluation sur tout l'historique) :
+        # model, puis model_best s'il existe (sur la partie de sélection), puis le modèle retenu
+        # sur la partie test (run avec holdout > 0).
+        weights = [w_sel] + ([w_sel] if has_best else []) + ([w_test] if holdout else [])
+        n_evals = len(weights)
 
         # ETA pondérée par la taille des fichiers (BTC ~ 46 000 h, AAPL ~ 3 500 h)
         sizes = [max(os.path.getsize(p), 1) for p in cfg.datasets()]
@@ -546,49 +601,73 @@ class Trainer:
                 frac = sum(sizes[:done]) / sum(sizes) if len(sizes) == total else done / total
                 frac = min(max(frac, 1e-6), 1.0)
                 eta = elapsed / frac * (1 - frac)
-                if index < n_evals:  # il reste l'éval du meilleur checkpoint
-                    eta += elapsed / frac
+                rest = sum(weights[index:])  # évaluations qui restent après celle-ci
+                if rest:
+                    eta += elapsed / frac / weights[index - 1] * rest
                 self.status.update(eval_progress={"kind": "final", "model": label, "done": done,
                                                   "total": total, "dataset": name},
                                    eta_seconds=eta)
                 self.message(f"Évaluation finale ({label}, {index}/{n_evals}) : {done}/{total} datasets ({name})")
             return progress
 
-        self.message(f"Évaluation finale (model, 1/{n_evals})…", write=True,
-                     eta_seconds=(self.eval_duration_est or DEFAULT_EVAL_SECONDS) * n_evals)
-        res_final = evaluate(model_policy(model), cfg, progress=make_progress("model", 1))
+        self.message(f"Évaluation finale (model{sel_txt}, 1/{n_evals})…", write=True,
+                     eta_seconds=(self.eval_duration_est or DEFAULT_EVAL_SECONDS) * sum(weights))
+        res_final = evaluate(model_policy(model), cfg, progress=make_progress(f"model{sel_txt}", 1),
+                             part=sel_part)
         score_final = float(res_final["portfolio_valuation"].mean())
-        print(f"Score modèle de fin : {score_final:.2f}", flush=True)
+        print(f"Score modèle de fin{sel_txt} : {score_final:.2f}", flush=True)
 
-        res_best, chosen, score_best_ckpt = res_final, "model", None
+        res_best, chosen, chosen_model, score_best_ckpt = res_final, "model", model, None
         if has_best:
-            self.message(f"Évaluation finale (model_best, 2/{n_evals})…", write=True)
+            self.message(f"Évaluation finale (model_best{sel_txt}, 2/{n_evals})…", write=True)
             best_model = SAC.load(str(self.path("model_best")), device="cpu")
-            res_tmp = evaluate(model_policy(best_model), cfg, progress=make_progress("model_best", 2))
+            res_tmp = evaluate(model_policy(best_model), cfg,
+                               progress=make_progress(f"model_best{sel_txt}", 2), part=sel_part)
             score_best_ckpt = float(res_tmp["portfolio_valuation"].mean())
-            print(f"Score meilleur checkpoint : {score_best_ckpt:.2f}", flush=True)
+            print(f"Score meilleur checkpoint{sel_txt} : {score_best_ckpt:.2f}", flush=True)
             if score_best_ckpt > score_final:
-                res_best, chosen = res_tmp, "model_best"
+                res_best, chosen, chosen_model = res_tmp, "model_best", best_model
+        # score du modèle retenu sur la partie de sélection (= score officiel sans holdout)
+        score_sel = float(res_best["portfolio_valuation"].mean())
 
-        score = float(res_best["portfolio_valuation"].mean())
-        bh_per = res_bh["portfolio_valuation"]
-        per_dataset = []
-        for name, row in res_best.iterrows():
-            per_dataset.append({
-                "dataset": name,
-                "portfolio_valuation": float(row["portfolio_valuation"]),
-                "market_return_%": float(row["market_return_%"]),
-                "bankrupt": bool(row["bankrupt"]),
-                "mean_position": float(row["mean_position"]),
-                "trades_%": float(row["trades_%"]),
-                "buy_and_hold": float(bh_per[name]) if name in bh_per.index else None,
-            })
-        better = score > bh_score
-        atomic_write_json(self.path("final_eval"), {
+        def per_dataset_rows(res, res_bh_part) -> list[dict]:
+            bh_per = res_bh_part["portfolio_valuation"]
+            rows = []
+            for name, row in res.iterrows():
+                rows.append({
+                    "dataset": name,
+                    "portfolio_valuation": float(row["portfolio_valuation"]),
+                    "market_return_%": float(row["market_return_%"]),
+                    "bankrupt": bool(row["bankrupt"]),
+                    "mean_position": float(row["mean_position"]),
+                    "trades_%": float(row["trades_%"]),
+                    "buy_and_hold": float(bh_per[name]) if name in bh_per.index else None,
+                    "start": row.get("start"),
+                    "end": row.get("end"),
+                })
+            return rows
+
+        if holdout:
+            # Le modèle est déjà choisi (sur la partie entraînement) : la partie test n'est jouée
+            # qu'une fois, ici, et son résultat ne change plus rien au choix.
+            label = f"{chosen} · partie test"
+            self.message(f"Évaluation finale ({label}, {n_evals}/{n_evals})…", write=True)
+            res_out = evaluate(model_policy(chosen_model), cfg, progress=make_progress(label, n_evals),
+                               part="test")
+            res_bh_out, bh_out = res_bh_test, bh_test
+        else:
+            res_out, res_bh_out, bh_out = res_best, res_bh, bh_score
+        score = float(res_out["portfolio_valuation"].mean())
+        better = score > bh_out
+        final = {
             "score": score,
-            "buy_and_hold": bh_score,
+            "buy_and_hold": bh_out,
             "model": chosen,
-            "per_dataset": per_dataset,
+            "per_dataset": per_dataset_rows(res_out, res_bh_out),
+            "eval_part": "test" if holdout else "full",   # données de score / buy_and_hold / per_dataset
+            "holdout": float(cfg.holdout),
+            "test_start": test_start_iso,                  # date de coupe T (None sans test)
+            "selection_part": sel_part,                    # données du choix model / model_best
             "score_model": score_final,
             "score_model_best": score_best_ckpt,
             "beats_buy_and_hold": better,
@@ -596,27 +675,53 @@ class Trainer:
             "stopped_early": self.stop_requested,
             "train_minutes": train_minutes,
             "finished_at": now_iso(),
-        }, indent=2, retries=100)
+        }
+        if holdout:
+            final["train"] = {  # le même modèle sur la partie entraînement (déjà vue)
+                "score": score_sel,
+                "buy_and_hold": bh_score,
+                "beats_buy_and_hold": score_sel > bh_score,
+                "per_dataset": per_dataset_rows(res_best, res_bh),
+            }
+        atomic_write_json(self.path("final_eval"), final, indent=2, retries=100)
         verdict = "MIEUX" if better else "MOINS BIEN"
-        print(f"Score retenu : {score:.2f} ({chosen}) | buy & hold : {bh_score:.2f} -> {verdict} "
+        where = " sur la partie test" if holdout else ""
+        print(f"Score retenu{where} : {score:.2f} ({chosen}) | buy & hold : {bh_out:.2f} -> {verdict} "
               f"que le buy & hold", flush=True)
+        if holdout:
+            print(f"Même modèle sur la partie entraînement : {score_sel:.2f} | buy & hold : {bh_score:.2f}",
+                  flush=True)
 
         if self.wandb_run is not None:
             try:
                 import pandas as pd
                 run = self.wandb_run
-                run.summary["portfolio_valuation_mean"] = score
-                run.summary["buy_and_hold_mean"] = bh_score
+                if holdout:
+                    # clés distinctes : ces scores ne sont pas comparables au score officiel
+                    run.summary["test/portfolio_valuation_mean"] = score
+                    run.summary["test/buy_and_hold_mean"] = bh_out
+                    run.summary["train_part/portfolio_valuation_mean"] = score_sel
+                    run.summary["train_part/buy_and_hold_mean"] = bh_score
+                    key_prefix = "test/"
+                else:
+                    run.summary["portfolio_valuation_mean"] = score
+                    run.summary["buy_and_hold_mean"] = bh_score
+                    key_prefix = ""
                 run.summary["model_path"] = str(self.path(chosen))
-                for name, v in res_best["portfolio_valuation"].items():
-                    run.summary[f"portfolio_valuation/{name}"] = v
+                for name, v in res_out["portfolio_valuation"].items():
+                    run.summary[f"{key_prefix}portfolio_valuation/{name}"] = v
                 comparison = pd.DataFrame({
-                    "buy_and_hold": res_bh["portfolio_valuation"],
-                    "sac": res_best["portfolio_valuation"],
-                    "sac_mean_position": res_best["mean_position"],
-                    "sac_trades_%": res_best["trades_%"],
-                }).round(2)
-                run.log({"eval/per_dataset": self.wandb.Table(dataframe=comparison.reset_index())})
+                    "buy_and_hold": res_bh_out["portfolio_valuation"],
+                    "sac": res_out["portfolio_valuation"],
+                    "sac_mean_position": res_out["mean_position"],
+                    "sac_trades_%": res_out["trades_%"],
+                })
+                if holdout:
+                    comparison["buy_and_hold_train_part"] = res_bh["portfolio_valuation"]
+                    comparison["sac_train_part"] = res_best["portfolio_valuation"]
+                comparison = comparison.round(2)
+                table_key = "test/per_dataset" if holdout else "eval/per_dataset"
+                run.log({table_key: self.wandb.Table(dataframe=comparison.reset_index())})
                 run.finish()
             except Exception as e:
                 print(f"[wandb] résumé final impossible : {e}", flush=True)
@@ -625,13 +730,15 @@ class Trainer:
 
         final_state = "stopped" if self.stop_requested else "finished"
         prefix = "Arrêté" if self.stop_requested else "Terminé"
+        what = "score test" if holdout else "score"
+        bh_what = "buy & hold test" if holdout else "buy & hold"
         self.status.update(
             state=final_state,
             final_score=score,
             eta_seconds=0.0,
             eval_progress=None,
             finished_at=now_iso(),
-            message=(f"{prefix} : score {score:.2f} ({chosen}) | buy & hold {bh_score:.2f} -> "
+            message=(f"{prefix} : {what} {score:.2f} ({chosen}) | {bh_what} {bh_out:.2f} -> "
                      f"{verdict} que le buy & hold"),
             write=True,
         )

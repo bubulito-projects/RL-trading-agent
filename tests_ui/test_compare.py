@@ -33,6 +33,7 @@ os.chdir(ROOT)
 
 from streamlit.testing.v1 import AppTest  # noqa: E402
 
+from stan_sac.config import TrainConfig  # noqa: E402
 from stan_sac_ui import compare_data as CD  # noqa: E402
 
 APP = str(ROOT / "app_sac.py")
@@ -44,6 +45,17 @@ DOGE = "binance-DOGEEUR-1h"
 LEVIER = "marché · positions 0–2 · deadband 0,10"
 MARCHE = "marché · positions 0–1 · deadband 0,10"
 NB = chr(0x202F)  # séparateur de milliers de fmt.py (espace fine insécable)
+
+
+# Éléments de la partie principale de la page Comparer (sans la section « Test hors échantillon »,
+# qui n'apparaît que s'il existe des runs avec test)
+MAIN_CHARTS = ("cmp_fig_groups", "cmp_fig_runs", "cmp_fig_heatmap")
+MAIN_DOWNLOADS = ("cmp_dl_runs", "cmp_dl_groups", "cmp_dl_detail")
+
+
+def keyed(at, kind: str, keys) -> list:
+    """Éléments `kind` (plotly_chart, download_button...) dont la clé Streamlit est dans `keys`."""
+    return [e for e in at.get(kind) if str(getattr(e.proto, "id", "")).rsplit("-", 1)[-1] in keys]
 
 
 def close(a, b, tol=1e-6) -> bool:
@@ -316,7 +328,8 @@ def expected_group(ref: str, excluded=()) -> tuple[list[str], float, float]:
     runs terminés, hors runs de test, dont config.json est identique à part seed / nom / notes /
     WandB / threads torch. Renvoie (noms, moyenne, écart-type n − 1) sur les datasets non exclus."""
     def useful(d: Path) -> dict:
-        cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
+        # clés absentes des vieilles configs (ex. holdout) = valeur par défaut, comme dans l'app
+        cfg = {**TrainConfig(run_name="_").to_dict(), **json.loads((d / "config.json").read_text(encoding="utf-8"))}
         return {k: v for k, v in cfg.items()
                 if k not in ("seed", "run_name", "notes", "use_wandb", "torch_threads") and not k.startswith("wandb_")}
 
@@ -354,8 +367,8 @@ def test_page_real_runs():
     for s in ("Comparer les runs", "Tous les runs", "Groupes de seeds", "Score par run", "Détail par dataset",
               "Ce qui diffère"):
         assert s in txt, f"section « {s} » absente"
-    assert len(at.get("plotly_chart")) == 3, len(at.get("plotly_chart"))
-    assert len(at.get("download_button")) == 3, len(at.get("download_button"))
+    assert len(keyed(at, "plotly_chart", MAIN_CHARTS)) == 3, [e.proto.id for e in at.get("plotly_chart")]
+    assert len(keyed(at, "download_button", MAIN_DOWNLOADS)) == 3, [e.proto.id for e in at.get("download_button")]
     runs_df = next(d.value for d in at.dataframe if "Run" in d.value.columns and "Score final" in d.value.columns)
     for name in ("stan_sac_levier2", "stan_sac_seed1", "stan_sac_deadband", "test_1204_175040"):
         assert name in set(runs_df["Run"]), name
@@ -420,7 +433,7 @@ def test_page_fake_runs():
         ms.set_value([FAKES[0]]).run(timeout=TIMEOUT)
         check_no_exception(at, "comparer (un seul run)")
         assert "Un seul run sélectionné" in texts(at)
-        assert len(at.get("plotly_chart")) == 3
+        assert len(keyed(at, "plotly_chart", MAIN_CHARTS)) == 3
         g = groups_df(at)
         assert len(g) == 1 and int(g.iloc[0]["Runs"]) == 1 and math.isnan(g.iloc[0]["Écart-type"])
         # aucun run sélectionné
@@ -477,7 +490,7 @@ def test_page_empty_states():
         CD.load_records = lambda **kw: [CD.make_record("ui_test_vide", CFG_A, None, "training", "En cours")]
         at = compare_app()
         check_no_exception(at, "comparer (aucun résultat)")
-        assert "Aucun run n'a encore d'évaluation finale" in texts(at)
+        assert "n'a encore d'évaluation finale : rien à comparer" in texts(at)
     finally:
         CD.load_records = real
 

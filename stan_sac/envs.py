@@ -6,6 +6,10 @@
 - Évaluation : TradingEnv sur UN dataset parcouru en entier, en partant de 100 % cash
   (initial_position=0.0), + Deadband.
 
+Test hors échantillon (cfg.holdout > 0, ex. 0.2) : tous les datasets sont coupés à une même
+date T (cfg.test_start(), voir holdout.py). L'entraînement ne voit que les heures < T (partie
+« train ») ; les heures >= T (partie « test ») ne sont jouées qu'à l'évaluation finale.
+
 Limiter les trades (chaque changement de position coûte 0.1 % du montant échangé) :
 - bande morte (deadband) : appliquée à l'entraînement ET à l'évaluation ;
 - pénalité (trade_penalty) dans la récompense : uniquement à l'entraînement.
@@ -39,6 +43,7 @@ from .config import (  # noqa: E402
     TrainConfig,
 )
 from .features import preprocess  # noqa: E402
+from .holdout import PARTS, split_by_date  # noqa: E402
 
 # Liste des datasets avec la config par défaut (pour la config d'un run : cfg.datasets()).
 DATASETS = TrainConfig(run_name="_").datasets()
@@ -47,6 +52,18 @@ DATASETS = TrainConfig(run_name="_").datasets()
 def get_datasets(cfg: TrainConfig) -> list[str]:
     """Chemins des datasets du run (triés), d'après cfg.data_glob."""
     return cfg.datasets()
+
+
+# Parties d'un dataset : tout l'historique, ou partie entraînement / test (coupe à une même
+# date pour tous les datasets, voir holdout.py)
+DATA_PARTS = PARTS
+
+
+def preprocess_part(df: pd.DataFrame, cutoff=None, part: str = "full") -> pd.DataFrame:
+    """preprocess (features sur la série complète, sans données futures) puis partie `part`
+    (heures < cutoff pour "train", >= cutoff pour "test"). Fonction de module (utilisée via
+    functools.partial) pour rester picklable."""
+    return split_by_date(preprocess(df), cutoff, part)
 
 
 def _trade_cost(history, trade_penalty):
@@ -215,10 +232,12 @@ def env_params(cfg: TrainConfig) -> dict:
 
 def make_train_env(cfg: TrainConfig, recorder_callback=None):
     """Env d'entraînement (identique au notebook). `recorder_callback(summary, series)` :
-    si fourni, ajoute un EpisodeRecorder entre Deadband et ScaleReward."""
+    si fourni, ajoute un EpisodeRecorder entre Deadband et ScaleReward.
+    Avec cfg.holdout > 0, seule la partie « train » de chaque dataset est utilisée."""
     env = MultiDatasetTradingEnv(
         dataset_dir=cfg.data_glob_abs(),
-        preprocess=preprocess,
+        preprocess=(functools.partial(preprocess_part, cutoff=cfg.test_start(), part="train")
+                    if cfg.holdout > 0 else preprocess),
         max_episode_duration=cfg.episode_len,
         initial_position="random",
         **env_params(cfg),
@@ -230,8 +249,10 @@ def make_train_env(cfg: TrainConfig, recorder_callback=None):
     return Monitor(ScaleReward(env, cfg.reward_scale))
 
 
-def make_eval_env(dataset_path, cfg: TrainConfig):
-    # Pour lire l'historique / le nom : env.unwrapped.historical_info, env.unwrapped.name
-    df = preprocess(pd.read_pickle(dataset_path))
+def make_eval_env(dataset_path, cfg: TrainConfig, part: str = "full"):
+    """Env d'évaluation sur la partie `part` ("full", "train" ou "test", voir holdout.split_by_date)
+    d'un dataset. Pour lire l'historique / le nom : env.unwrapped.historical_info,
+    env.unwrapped.name"""
+    df = preprocess_part(pd.read_pickle(dataset_path), cfg.test_start() if part != "full" else None, part)
     env = TradingEnv(df=df, name=Path(dataset_path).stem, initial_position=0.0, **env_params(cfg))
     return Deadband(env, cfg.deadband) if cfg.deadband else env

@@ -141,6 +141,7 @@ def run_summaries() -> list[dict]:
             "timesteps": r.get("timesteps"),
             "score": r.get("final_score"),
             "started_at": r.get("started_at"),
+            "holdout": r.get("holdout") or 0.0,  # > 0 : le score est celui de la partie test
         })
     return out
 
@@ -162,32 +163,87 @@ def validate_config(cfg: TrainConfig) -> list[str]:
     return list(cfg.validate())
 
 
-def _bh_entry(cfg: dict) -> dict | None:
-    """Entrée du cache buy & hold pour cette config (même clé que
+def holdout_of(cfg: dict | None) -> float:
+    """Part de chaque dataset gardée pour le test (0.0 = pas de test hors échantillon)."""
+    try:
+        h = float((cfg or {}).get("holdout") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return h if 0 < h < 1 else 0.0
+
+
+def test_start(cfg: dict | None):
+    """Date de début de la période test d'un run avec test (pandas.Timestamp), None sinon ou si
+    les données sont illisibles. Calculée depuis les données (mise en cache, voir stan_sac/holdout.py)."""
+    if holdout_of(cfg) <= 0:
+        return None
+    try:
+        return TrainConfig.from_dict(cfg).test_start()
+    except Exception:  # noqa: BLE001  (données absentes ou illisibles : l'app ne doit pas planter)
+        return None
+
+
+def holdout_preview(cfg: dict | None) -> dict | None:
+    """Pour la page de lancement : date de coupe et part de test de chaque dataset
+    ({"start": Timestamp, "shares": {dataset: part de test}, "hours": {dataset: heures de test}})."""
+    if holdout_of(cfg) <= 0:
+        return None
+    try:
+        from stan_sac.holdout import part_sizes
+        c = TrainConfig.from_dict(cfg)
+        sizes = part_sizes(c.datasets(), c.holdout)
+        total = sum(v["full"] for v in sizes.values())
+        return {"start": c.test_start(), "shares": {k: v["test_share"] for k, v in sizes.items()},
+                "hours": {k: v["test"] for k, v in sizes.items()},
+                "test_weight": sum(v["test"] for v in sizes.values()) / total if total else 0.0}
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def eval_part_of(cfg: dict | None) -> str:
+    """Données des évaluations intermédiaires : "full", ou "train" pour un run avec test."""
+    return "train" if holdout_of(cfg) > 0 else "full"
+
+
+def _bh_entry(cfg: dict, part: str = "full") -> dict | None:
+    """Entrée du cache buy & hold pour cette config et cette partie (même clé que
     stan_sac.evaluation._bh_key, recopiée ici pour ne pas importer gym_trading_env)."""
     cache = R.read_json(BH_CACHE)
     if not isinstance(cache, dict):
         return None
+    holdout = holdout_of(cfg)
+    if part == "train" and holdout <= 0:
+        part = "full"
+    if part == "test" and holdout <= 0:
+        return None
     try:
-        key = json.dumps({
+        key = {
             "data_glob": cfg.get("data_glob", "data/*.pkl"),
             "position_range": [float(x) for x in cfg.get("position_range", (0.0, 1.0))],
             "deadband": float(cfg.get("deadband", 0.1)),
-        }, sort_keys=True)
+        }
     except (TypeError, ValueError):
         return None
-    entry = cache.get(key)
+    if part != "full":
+        start = test_start(cfg)
+        if start is None:
+            return None
+        key.update(holdout=holdout, part=part, test_start=start.strftime("%Y-%m-%dT%H:%M:%S"))
+    entry = cache.get(json.dumps(key, sort_keys=True))
     return entry if isinstance(entry, dict) and entry.get("rows") else None
 
 
 def bh_cached(cfg: dict) -> bool:
-    """True si le buy & hold de cette config est déjà en cache (pas de calcul au lancement)."""
+    """True si le(s) buy & hold dont ce run a besoin sont déjà en cache (pas de calcul au
+    lancement) : tout l'historique, ou parties entraînement et test pour un run avec test."""
+    if holdout_of(cfg) > 0:
+        return _bh_entry(cfg, "train") is not None and _bh_entry(cfg, "test") is not None
     return _bh_entry(cfg) is not None
 
 
-def bh_per_dataset(cfg: dict) -> dict[str, float]:
+def bh_per_dataset(cfg: dict, part: str = "full") -> dict[str, float]:
     """Buy & hold par dataset depuis le cache de stan_sac (vide si absent)."""
-    entry = _bh_entry(cfg)
+    entry = _bh_entry(cfg, part)
     out = {}
     for row in (entry or {}).get("rows") or []:
         try:

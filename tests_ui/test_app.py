@@ -104,6 +104,17 @@ DOGE = "binance-DOGEEUR-1h"
 
 
 # ----------------------------------------------------------------------------- helpers
+
+# Éléments de la partie principale de la page Comparer (sans la section « Test hors échantillon »,
+# qui n'apparaît que s'il existe des runs avec test)
+MAIN_CHARTS = ("cmp_fig_groups", "cmp_fig_runs", "cmp_fig_heatmap")
+MAIN_DOWNLOADS = ("cmp_dl_runs", "cmp_dl_groups", "cmp_dl_detail")
+
+
+def keyed(at, kind: str, keys) -> list:
+    """Éléments `kind` (plotly_chart, download_button...) dont la clé Streamlit est dans `keys`."""
+    return [e for e in at.get(kind) if str(getattr(e.proto, "id", "")).rsplit("-", 1)[-1] in keys]
+
 def texts(at: AppTest) -> str:
     """Tout le texte visible (markdown, titres, alertes, métriques...) en une chaîne."""
     out = []
@@ -211,9 +222,18 @@ def heatmap_rows(at: AppTest) -> list[str]:
     raise AssertionError("carte de chaleur introuvable")
 
 
+def _is_holdout_dir(d: Path) -> bool:
+    try:
+        return float(json.loads((d / "config.json").read_text(encoding="utf-8")).get("holdout") or 0) > 0
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def _useful_config(d: Path) -> dict:
-    """config.json brut sans les réglages sans effet sur le résultat (seed, nom, notes, WandB, threads)."""
-    cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
+    """config.json sans les réglages sans effet sur le résultat (seed, nom, notes, WandB, threads) ;
+    clés absentes des vieilles configs (ex. holdout) = valeur par défaut, comme dans l'app."""
+    from stan_sac.config import TrainConfig
+    cfg = {**TrainConfig(run_name="_").to_dict(), **json.loads((d / "config.json").read_text(encoding="utf-8"))}
     return {k: v for k, v in cfg.items()
             if k not in ("seed", "run_name", "notes", "use_wandb", "torch_threads") and not k.startswith("wandb_")}
 
@@ -362,9 +382,11 @@ def test_compare_real_runs():
     for s in ("Comparer les runs", "Tous les runs", "Groupes de seeds", "Score par run", "Détail par dataset",
               "Ce qui diffère"):
         assert s in txt, f"section « {s} » absente"
-    assert len(at.get("plotly_chart")) == 3, len(at.get("plotly_chart"))
+    assert len(keyed(at, "plotly_chart", MAIN_CHARTS)) == 3, [e.proto.id for e in at.get("plotly_chart")]
     names = set(table(at, "Run", "Score final")["Run"])
-    real = {d.name for d in real_run_dirs() if (d / "config.json").exists() or (d / "status.json").exists()}
+    # les runs avec test hors échantillon sont dans leur propre section, pas dans ce tableau
+    real = {d.name for d in real_run_dirs() if ((d / "config.json").exists() or (d / "status.json").exists())
+            and not _is_holdout_dir(d)}
     assert real <= names, f"vrais runs absents du tableau : {real - names}"
     assert not any(n.startswith("_") for n in names), names  # ni _cache ni _corbeille
     default = at.multiselect(key="cmp_runs").value

@@ -18,12 +18,13 @@ WINDOWS = {"1 semaine": 7, "1 mois": 30, "3 mois": 91}
 
 
 @st.cache_data(max_entries=32, show_spinner=False)
-def run_replay(model_path: str, mtime: float, dataset: str, cfg_json: str) -> pd.DataFrame:
-    """Rejoue le modèle sur tout le dataset (mis en cache : même modèle + dataset = instantané)."""
+def run_replay(model_path: str, mtime: float, dataset: str, cfg_json: str, part: str = "full") -> pd.DataFrame:
+    """Rejoue le modèle sur tout le dataset, ou sur sa partie `part` ("train" / "test" d'un run
+    avec test hors échantillon). Mis en cache : même modèle + dataset + partie = instantané."""
     from stan_sac.config import TrainConfig  # import lourd (gym_trading_env, torch) seulement ici
     from stan_sac.evaluation import replay
     cfg = TrainConfig.from_dict(json.loads(cfg_json))
-    return replay(model_path, dataset, cfg)
+    return replay(model_path, dataset, cfg, part=part)
 
 
 def list_models() -> list[dict]:
@@ -57,7 +58,8 @@ def dataset_names(cfg: dict) -> list[str]:
 st.title("Rejouer un modèle")
 st.caption("Fait jouer un modèle entraîné sur un dataset **complet**, sans exploration, exactement comme "
            "l'évaluation officielle (départ 100 % cash, frais 0,1 %, bande morte du run), puis montre "
-           "heure par heure ce qu'il fait.")
+           "heure par heure ce qu'il fait. Pour un run avec test hors échantillon, on peut aussi le faire "
+           "jouer sur sa seule partie test (jamais vue) ou sa partie entraînement.")
 
 models = list_models()
 if not models:
@@ -85,6 +87,21 @@ with st.container(horizontal=True, vertical_alignment="bottom", gap="small"):
     st.selectbox("Dataset", names, key="replay_dataset", format_func=F.dataset_label, width=220)
     go_btn = st.button("Rejouer", type="primary", icon=":material/play_arrow:", key="replay_go")
 
+holdout = B.holdout_of(model["cfg"])
+_start = B.test_start(model["cfg"]) if holdout > 0 else None
+_start_txt = f"{_start:%d/%m/%Y}" if _start is not None else "?"
+PART_LABELS = {"test": f"Période test (à partir du {_start_txt}, jamais vue)",
+               "train": f"Partie entraînement (avant le {_start_txt}, déjà vue)", "full": "Tout l'historique"}
+if holdout > 0:
+    if st.session_state.get("replay_part") not in PART_LABELS:
+        st.session_state["replay_part"] = "test"
+    part = st.segmented_control(
+        "Période jouée", list(PART_LABELS), format_func=PART_LABELS.get, key="replay_part",
+        help="Ce run a gardé la fin des données (à partir d'une même date pour les 9 datasets) pour un test hors "
+             "échantillon. Chaque partie est jouée comme un dataset à part : départ à 1 000, 100 % cash.") or "test"
+else:
+    part = "full"
+
 if model["legacy"]:
     st.caption("Modèle de l'ancien notebook : les réglages d'environnement par défaut actuels sont utilisés "
                "(bande morte 0,10, positions 0 → 1).")
@@ -93,7 +110,7 @@ cfg = B.TrainConfig.from_dict(model["cfg"]).to_dict()
 for k in ("run_name", "notes"):  # sans effet sur le replay (et run_name change à chaque appel par défaut)
     cfg.pop(k, None)
 req = {"path": str(model["path"]), "mtime": model["path"].stat().st_mtime,
-       "dataset": st.session_state["replay_dataset"], "cfg": json.dumps(cfg, sort_keys=True)}
+       "dataset": st.session_state["replay_dataset"], "cfg": json.dumps(cfg, sort_keys=True), "part": part}
 if go_btn:
     st.session_state["replay_req"] = req
 current = st.session_state.get("replay_req")
@@ -104,7 +121,8 @@ if current != req:
 
 try:
     with st.spinner(f"L'agent joue sur {F.dataset_label(current['dataset'])}…"):
-        df = run_replay(current["path"], current["mtime"], current["dataset"], current["cfg"])
+        df = run_replay(current["path"], current["mtime"], current["dataset"], current["cfg"],
+                        current.get("part", "full"))
 except Exception as exc:
     st.error(f"Impossible de rejouer ce modèle : {type(exc).__name__}: {exc}", icon=":material/error:")
     st.stop()
@@ -127,7 +145,8 @@ cols[3].metric("Trades", F.num(n_trades), f"{F.pct(100 * n_trades / max(1, len(p
 cols[4].metric("Position moyenne", F.pct(100 * float(pos.mean()), 0), border=True,
                help="0 % = tout en cash, 100 % = tout investi.")
 
-st.markdown(f"**Toute la période — du {F.day(df.index[0])} au {F.day(df.index[-1])} ({F.num(len(df))} heures)**")
+period_name = {"test": "Période test", "train": "Partie entraînement"}.get(current.get("part"), "Toute la période")
+st.markdown(f"**{period_name} — du {F.day(df.index[0])} au {F.day(df.index[-1])} ({F.num(len(df))} heures)**")
 st.plotly_chart(C.overview_figure(list(df.index), pf, bh, height=280), key="replay_overview",
                 config=C.PLOTLY_CONFIG)
 

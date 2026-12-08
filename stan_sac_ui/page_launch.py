@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 
 import streamlit as st
 
-from stan_sac.config import REWARD_MODES
+from stan_sac.config import HOLDOUT_DEFAULT, HOLDOUT_MAX, HOLDOUT_MIN, REWARD_MODES
 from stan_sac_ui import backend as B
 from stan_sac_ui import fmt as F
 
@@ -29,6 +29,7 @@ def _form_values(d: dict) -> dict:
     """Config (dict TrainConfig) -> valeurs des widgets (clés cfg_*)."""
     ent = d.get("ent_coef", "auto")
     is_auto = isinstance(ent, str) and ent.startswith("auto")
+    holdout = B.holdout_of(d)
     lo, hi = (list(d.get("position_range") or (0.0, 1.0)) + [0.0, 1.0])[:2]
     return {
         "cfg_timesteps": int(d["timesteps"]),
@@ -53,6 +54,8 @@ def _form_values(d: dict) -> dict:
         "cfg_torch_threads": int(d["torch_threads"]),
         "cfg_use_wandb": bool(d["use_wandb"]),
         "cfg_notes": str(d.get("notes") or ""),
+        "cfg_holdout_on": holdout > 0,
+        "cfg_holdout_pct": int(round(100 * holdout)) if holdout > 0 else int(round(100 * HOLDOUT_DEFAULT)),
     }
 
 
@@ -83,6 +86,9 @@ for key, value in _form_values(DEFAULTS).items():
 st.session_state.setdefault("cfg_run_name", _fresh_name())
 if st.session_state.pop("regen_run_name", False):
     st.session_state["cfg_run_name"] = _fresh_name()
+# part de test mémorisée hors des bornes actuelles du curseur (ex. ancienne valeur) : ramenée dedans
+st.session_state["cfg_holdout_pct"] = min(max(int(st.session_state["cfg_holdout_pct"]), int(round(100 * HOLDOUT_MIN))),
+                                          int(round(100 * HOLDOUT_MAX)))
 if st.session_state["cfg_learning_rate"] not in LR_CHOICES:
     LR_CHOICES = sorted(set(LR_CHOICES) | {st.session_state["cfg_learning_rate"]})
 if st.session_state["cfg_batch_size"] not in BATCH_CHOICES:
@@ -167,6 +173,35 @@ with form_col:
                 key="cfg_eval_every", persist_state=PERSIST,
                 help="Toutes les N étapes, l'agent est évalué sur les 9 datasets en entier (score officiel, "
                      "≈ 3 min) et le meilleur modèle est gardé. 0 = jamais (seulement l'évaluation finale).")
+            st.toggle(
+                "Garder la fin des données pour un test hors échantillon", key="cfg_holdout_on",
+                persist_state=PERSIST,
+                help="Coupe les 9 datasets à une **même date** : l'agent s'entraîne (et le meilleur modèle est "
+                     "choisi) uniquement sur les heures d'avant, puis il est joué **une seule fois**, à la fin, "
+                     "sur les heures d'après, qu'il n'a jamais vues (ni sur cet actif, ni sur un autre). On voit "
+                     "ainsi s'il sait trader un marché inconnu ou s'il a surtout appris cet historique. Le score "
+                     "de ce run porte alors sur la période test : il n'est **pas** comparable au score officiel "
+                     "(tout l'historique), à garder pour le rapport.")
+            st.slider(
+                "Part gardée pour le test (en moyenne par dataset)", min_value=int(round(100 * HOLDOUT_MIN)),
+                max_value=int(round(100 * HOLDOUT_MAX)), step=5, format="%d %%", key="cfg_holdout_pct",
+                disabled=not st.session_state["cfg_holdout_on"], persist_state=PERSIST,
+                help="La date de coupe est choisie pour que chaque dataset garde en moyenne cette part de ses "
+                     "heures en test. Les cryptos commencent en 2020 et les actions, l'or et les indices fin 2023 : "
+                     "à date égale, la part de test est donc plus petite pour les cryptos.")
+            if st.session_state["cfg_holdout_on"]:
+                _preview = B.holdout_preview({**DEFAULTS, "holdout": st.session_state["cfg_holdout_pct"] / 100})
+                if _preview and _preview.get("start") is not None:
+                    _crypto = [v for k, v in _preview["shares"].items() if k.startswith("binance")]
+                    _other = [v for k, v in _preview["shares"].items() if not k.startswith("binance")]
+
+                    def _rng(vals):
+                        lo, hi = 100 * min(vals), 100 * max(vals)
+                        return F.pct(lo, 0) if round(lo) == round(hi) else f"{F.num(lo, 0)} à {F.pct(hi, 0)}"
+                    _parts = ([f"{_rng(_crypto)} des heures des cryptos"] if _crypto else []) + \
+                             ([f"{_rng(_other)} pour les actions, indices et or"] if _other else [])
+                    st.caption(f"Test : toutes les heures à partir du **{_preview['start']:%d/%m/%Y}** "
+                               f"({', '.join(_parts)}).")
 
     with right:
         with st.container(border=True):
@@ -308,6 +343,7 @@ values = {
     "net_arch": net_arch or DEFAULTS.get("net_arch", [64, 64]),
     "seed": int(ss["cfg_seed"]),
     "eval_every": int(ss["cfg_eval_every"]),
+    "holdout": int(ss["cfg_holdout_pct"]) / 100 if ss["cfg_holdout_on"] else 0.0,
     "torch_threads": int(ss["cfg_torch_threads"]),
     "use_wandb": bool(ss["cfg_use_wandb"]),
     "wandb_entity": DEFAULTS.get("wandb_entity"),
@@ -335,17 +371,26 @@ with side_col:
         n_inter = values["timesteps"] // values["eval_every"] if values["eval_every"] > 0 else 0
         n_final = 1 + (1 if n_inter > 0 else 0)
         n_base = 0 if B.bh_cached(values) else 1  # buy & hold à calculer au démarrage du run
-        n_evals = n_inter + n_final + n_base
+        # Avec un test hors échantillon, les évaluations intermédiaires et le choix du modèle ne
+        # jouent que la partie entraînement (1 − holdout), puis le modèle retenu joue la partie test.
+        h = values["holdout"]
+        if h > 0:  # part réelle des heures dans la période test (tous datasets confondus)
+            h = (B.holdout_preview(values) or {}).get("test_weight", h)
+        w_sel = 1 - h
+        n_evals = n_inter + n_final + n_base + (1 if h > 0 else 0)
         eval_s, n_measured = B.typical_eval_seconds(values["data_glob"], default=EVAL_MINUTES * 60)
-        total_s = train_s + n_evals * eval_s
+        evals_s = ((n_inter + n_final) * w_sel + h + n_base) * eval_s
+        total_s = train_s + evals_s
         if active_runs:
             total_s *= 2
         st.metric("Durée estimée", f"≈ {F.duration(total_s)}", label_visibility="collapsed")
         details = [f"Entraînement ≈ {F.duration(train_s)} (≈ {fps} pas/s)",
-                   f"{n_evals} évaluation{'s' if n_evals > 1 else ''} × ~{F.duration(eval_s)}"
+                   f"{n_evals} évaluation{'s' if n_evals > 1 else ''} ≈ {F.duration(evals_s)}"
                    f" ({n_inter} intermédiaire{'s' if n_inter > 1 else ''}, {n_final} finale{'s' if n_final > 1 else ''}"
+                   + (", 1 sur la partie test" if h > 0 else "")
                    + (", 1 buy & hold" if n_base else "") + ")",
-                   (f"Durée d'une évaluation mesurée sur tes runs ({n_measured} mesures)" if n_measured
+                   (f"Une évaluation sur tout l'historique ≈ {F.duration(eval_s)}, mesurée sur tes runs "
+                    f"({n_measured} mesures)" if n_measured
                     else f"Durée d'une évaluation supposée (~{EVAL_MINUTES:.0f} min) : elle sera mesurée "
                          "dès ton premier run avec évaluations")]
         if active_runs:
@@ -365,7 +410,8 @@ with side_col:
               "gamma": "gamma", "batch_size": "batch_size", "buffer_size": "buffer_size",
               "learning_starts": "learning_starts", "ent_coef": "ent_coef", "net_arch": "net_arch",
               "seed": "seed", "eval_every": "eval_every", "tau": "tau", "reward_scale": "reward_scale",
-              "torch_threads": "threads", "use_wandb": "WandB", "reward": "récompense"}
+              "torch_threads": "threads", "use_wandb": "WandB", "reward": "récompense",
+              "holdout": "test hors échantillon"}
 
     def _show(v):
         """Valeur à la française : 100 000, 0,1, 3e-4 ; listes avec « ; » si décimales."""
@@ -385,12 +431,16 @@ with side_col:
             return REWARD_MODES[v].lower()
         return str(v)
 
+    def _show_holdout(v):
+        return f"{F.pct(100 * v, 0)} des données" if v and v > 0 else "non"
+
     for k, lab in labels.items():
         a, b = DEFAULTS.get(k), values.get(k)
         if isinstance(a, (list, tuple)):
             a, b = [float(x) for x in a], [float(x) for x in (b or [])]
         if a != b:
-            changed.append(f"{lab} : {_show(DEFAULTS.get(k))} → **{_show(values.get(k))}**")
+            show = _show_holdout if k == "holdout" else _show
+            changed.append(f"{lab} : {show(DEFAULTS.get(k))} → **{show(values.get(k))}**")
     with st.container(border=True):
         st.markdown("##### :material/difference: Par rapport au notebook")
         st.caption("  \n".join(changed) if changed else "Aucun changement : réglages du notebook.")
