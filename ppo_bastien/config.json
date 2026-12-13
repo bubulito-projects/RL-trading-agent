@@ -1,0 +1,37 @@
+{
+    "split": {
+        "val_start": null
+    },
+    "features": {
+        "return_horizons": [1, 24, 168, 720],
+        "rsi_periods": [14],
+        "macd": [12, 26, 9],
+        "volatility_windows": [24, 168]
+    },
+    "env": {
+        "positions": [0, 1],
+        "reward": "log_return",
+        "decision_every": 24,
+        "train_episode_len": 4320,
+        "n_envs": 4,
+        "ruin_penalty": 10
+    },
+    "training": {
+        "algo": "PPO",
+        "total_timesteps": 1000000,
+        "seed": 0,
+        "normalize_reward": true,
+        "eval_every": 50000
+    },
+    "ppo": {
+        "learning_rate": 0.0003,
+        "n_steps": 2048,
+        "batch_size": 64,
+        "n_epochs": 4,
+        "gamma": 0.99,
+        "ent_coef": 0.02,
+        "policy_kwargs": {
+            "net_arch": [64, 64]
+        }
+    }
+}

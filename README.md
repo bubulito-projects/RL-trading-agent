@@ -20,3 +20,5 @@ Le rapport est aussi rendu en PDF à la racine du dépot.
 - un dossier par algorithme
   
 Notes : `dqn/` : agent DQN (voir `dqn/CONCLUSIONS.md` pour la démarche et les résultats détaillés)
+
+`ppo_bastien/` : agent PPO (voir `ppo_bastien/README.md`)
