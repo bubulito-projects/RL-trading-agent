@@ -9,12 +9,12 @@
 | | Score moyen (9 datasets) | Bat le *buy & hold* ? |
 |---|---|---|
 | *Buy & hold* (référence) | 3 328 | – |
-| Meilleur run SAC (`stan_sac_levier2_seed1`) | **8 456** | oui, sur 6 datasets sur 9 |
-| SAC final, moyenne sur 3 seeds | **6 452 ± 1 963** | oui, avec chacune des 3 seeds |
+| SAC à 100 000 pas (run 4), moyenne sur 3 seeds | **6 452 ± 1 963** | oui, avec chacune des 3 seeds |
+| SAC à 300 000 pas (run 5, `stan_sac_1211_134859`, seed 0 seule) | **13 094** (modèle retenu : meilleur checkpoint) ; 11 262 (modèle de fin, sans sélection) | oui, sur les 9 datasets (les deux modèles) |
 
-En quatre étapes, l'agent passe de 591 (il se ruine en frais) à 6 452 en moyenne. Chaque étape corrige un défaut identifié lors de la précédente : trop de trades, puis un agent trop prudent, puis une exposition limitée.
+En quatre runs (trois corrections successives), l'agent passe de 591 (il se ruine en frais) à 6 452 en moyenne. Chaque correction répond à un défaut identifié lors du run précédent : trop de trades, puis un agent trop prudent, puis une exposition limitée. Un cinquième run, 3 fois plus long, atteint **11 262** en fin d'entraînement, contre 6 122 pour la même seed à 100 000 pas (×1,8). Son meilleur checkpoint, retenu, fait **13 094**, mais ce chiffre est choisi après coup sur les données du score, et le run 5 ne repose que sur une seed (section 4).
 
-Ce qui est solide : hors DOGE, l'agent bat le *buy & hold* d'environ **+50 %**, de façon très régulière d'une seed à l'autre. Ce qui ne l'est pas : le résultat sur DOGE dépend surtout du hasard (de 444 à 37 426 selon la seed). Et une bonne partie du score vient du **levier** autorisé sur des marchés tous haussiers (voir section 6).
+Ce qui est solide : hors DOGE, l'agent bat le *buy & hold* d'environ **+50 %** à 100 000 pas, de façon très régulière d'une seed à l'autre. Ce qui ne l'est pas : le résultat sur DOGE dépend surtout du hasard (de 444 à 37 426 selon la seed). Au run 4, une bonne partie du score vient du **levier** autorisé sur des marchés tous haussiers (voir section 6). Au run 5, l'agent fait environ 3 fois mieux qu'une position fixe de même exposition moyenne, mais seulement sur les données d'entraînement et avec une seule seed.
 
 ---
 
@@ -49,10 +49,10 @@ Nous utilisons l'implémentation de Stable-Baselines3 (Haarnoja et al., 2018). P
 
 | Hyperparamètre | Valeur | Justification |
 |---|---|---|
-| Pas d'entraînement | 100 000 | ≈ 13 à 17 min sur CPU (Intel Core Ultra 5 125H) |
+| Pas d'entraînement | 100 000 (runs 1 à 4), 300 000 (run 5) | ≈ 13 à 17 min sur CPU (Intel Core Ultra 5 125H), ≈ 60 min pour 300 000 pas |
 | Réseaux (acteur, 2 critiques) | 2 couches de 64 neurones | 17 entrées ; 64×64 est ~3× plus rapide que le 256×256 par défaut, sans perte constatée |
 | `learning_rate` | 3e-4 | défaut SB3 |
-| `batch_size` / `buffer_size` | 256 / 200 000 | défauts SB3 |
+| `batch_size` / `buffer_size` | 256 / 200 000 | 256 : défaut SB3. 200 000 au lieu de 1 000 000 (défaut SB3) : assez pour 100 000 pas ; au-delà de 200 000 pas, les transitions les plus anciennes sont remplacées |
 | `learning_starts` | 5 000 | actions aléatoires avant d'apprendre |
 | `gamma` | 0,99 | horizon d'environ 100 h |
 | `tau` | 0,005 | défaut SB3 |
@@ -79,13 +79,13 @@ Trois choix de conception :
 - **Clipping** dans [-5, 5], pour éviter les valeurs extrêmes.
 
 ### 3.3 Actions
-Actions **continues** : la position est comprise dans `[0, 1]` (sans emprunt) pour les runs 1 à 3, puis dans `[0, 2]` (levier jusqu'à ×2) pour le run 4.
+Actions **continues** : la position est comprise dans `[0, 1]` (sans emprunt) pour les runs 1 à 3, puis dans `[0, 2]` (levier jusqu'à ×2) pour les runs 4 et 5.
 
 **Bande morte** (à partir du run 2) : si la position demandée s'écarte de moins de 0,10 de la position actuelle, la position n'est pas modifiée, ce qui évite une transaction et ses frais. Elle s'applique à l'entraînement comme à l'évaluation, puisque le sujet autorise à modifier l'action en sortie de l'algorithme.
 
 ### 3.4 Récompense
 - **Rendement du portefeuille** (runs 1 et 2) : `log(V_t / V_{t-1})`. Sa somme sur un épisode vaut `log(V_final / V_initial)` : maximiser la récompense revient donc à maximiser la métrique.
-- **Rendement par rapport au marché** (runs 3 et 4) : `log(V_t / V_{t-1}) − log(P_t / P_{t-1})`. La somme vaut `log(V_final / buy&hold_final)`. Rester en cash pendant une hausse est puni, sortir avant une baisse est récompensé, et être 100 % investi rapporte environ 0 : l'agent apprend à **battre le marché**.
+- **Rendement par rapport au marché** (runs 3 à 5) : `log(V_t / V_{t-1}) − log(P_t / P_{t-1})`. La somme vaut `log(V_final / buy&hold_final)`. Rester en cash pendant une hausse est puni, sortir avant une baisse est récompensé, et être 100 % investi rapporte environ 0 : l'agent apprend à **battre le marché**.
 - **Pénalité de trading** (à partir du run 2) : `− 0,005 × |Δposition|`, soit environ 5× les vrais frais, pour que le coût des transactions soit perçu pendant l'apprentissage.
 - La récompense est multipliée par 100, car les log-rendements horaires (de l'ordre de 1e-3) sont trop petits pour les réseaux.
 
@@ -156,14 +156,54 @@ Le levier a un coût en risque :
 - sur DOGE, la seed 2 finit à **444** (−88 %), en levier au mauvais moment ;
 - l'agent n'a jamais fait faillite, mais il en est passé près.
 
+**Hypothèse pour la suite :** 100 000 pas, c'est seulement une quinzaine d'épisodes d'un mois par dataset. L'agent n'a probablement pas fini d'apprendre.
+
+### Run 5 : entraînement 3 fois plus long (300 000 pas)
+*`stan_sac_1211_134859` (seed 0), ≈ 60 min d'entraînement.*
+
+La configuration est exactement celle du run 4, seed 0 ; seul le nombre de pas change. La mémoire (*replay buffer*) reste à 200 000 transitions : au-delà de 200 000 pas, les plus anciennes sont remplacées. Le run est d'ailleurs **identique au run 4 jusqu'à 100 000 pas** : mêmes épisodes d'entraînement et mêmes évaluations (2 530 et 6 368). Les différences qui suivent viennent donc uniquement des 200 000 pas supplémentaires.
+
+| Pas | 50 000 | 100 000 | 150 000 | 200 000 | 250 000 | 300 000 |
+|---|---|---|---|---|---|---|
+| Score | 2 530 | 6 368 | 5 924 | 6 413 | **13 094** | 10 145 |
+| DOGE seul | 4 033 | 17 814 | 15 977 | 20 785 | 51 104 | 18 030 |
+| Moyenne hors DOGE (8 datasets) | 2 342 | 4 937 | 4 667 | 4 616 | 8 343 | 9 160 |
+| Datasets battus | 5/9 | 8/9 | 8/9 | 9/9 | 9/9 | 9/9 |
+| Heures avec un trade (BTC) | 11,5 % | 5,6 % | 3,9 % | 3,8 % | 1,9 % | 2,4 % |
+
+Deux modèles sont à considérer, et les deux battent le *buy & hold* sur les 9 datasets :
+- le **modèle de fin d'entraînement** : **11 262** (3,4 fois le *buy & hold*), sans aucune sélection. À seed égale, le modèle de fin du run 4 faisait 6 122, soit un gain de ×1,8 ;
+- le **meilleur checkpoint** (250 000 pas), retenu par le programme : **13 094** (3,9 fois le *buy & hold*).
+
+| | BTC | DOGE | ETH | AAPL | CAC40 | EURUSD | Or | S&P500 | STOXX50 |
+|---|---|---|---|---|---|---|---|---|---|
+| Modèle de fin | 29 662 | 19 945 | 41 646 | 2 122 | 1 259 | 1 086 | 2 515 | 1 578 | 1 543 |
+| Meilleur checkpoint | 20 228 | 51 104 | 37 197 | 2 088 | 1 153 | 1 077 | 2 156 | 1 515 | 1 330 |
+| *Buy & hold* | 7 433 | 3 578 | 10 888 | 1 378 | 1 053 | 1 055 | 1 975 | 1 368 | 1 219 |
+
+*Les chiffres par dataset du modèle de fin viennent d'une réévaluation de `model.zip` avec le même protocole, qui redonne exactement 11 262.*
+
+- **Le gain ne vient pas que de DOGE.** Hors DOGE, l'agent passe de 4 937 à 100 000 pas à 10 176 avec le modèle de fin (8 343 au meilleur checkpoint), contre 3 296 pour le *buy & hold*. Il progresse surtout sur BTC et ETH ; sur les actifs classiques, le gain est plus modeste.
+- **Le timing compte, sur ces données.** Une position fixe égale à la position moyenne de l'agent sur chaque dataset, tenue sans bouger, ne fait que 3 882 (exposition du modèle de fin) et 3 459 (exposition du meilleur checkpoint). Le modèle de fin fait donc environ 3 fois mieux. L'écart vient surtout des cryptos (de +215 % à +392 %) ; sur les actifs classiques, il va de 0 à +50 %.
+- **L'agent trade beaucoup moins qu'au début** : sur BTC, de 11,5 % des heures à 50 000 pas à environ 2 % sur les deux derniers checkpoints (avec une légère remontée à 300 000 pas).
+- **Sa position moyenne** va de 0,76 (CAC40) à 1,23 (EURUSD) au meilleur checkpoint, et de 0,93 à 1,57 avec le modèle de fin : il est en levier une bonne partie du temps, sans aller au maximum.
+- **Aucune faillite** (portefeuille à 0), ni sur les 417 épisodes d'entraînement, ni à l'évaluation. Les chutes maximales restent fortes sur les cryptos : de −72 à −77 % au meilleur checkpoint, de −80 à −92 % avec le modèle de fin (−92 % sur DOGE).
+
+Quatre réserves limitent la portée de ce résultat :
+- **Le score varie énormément d'un checkpoint à l'autre, à cause des trois cryptos.** Entre 200 000 et 250 000 pas, il double (6 413 → 13 094) : la moitié de la hausse vient de DOGE, l'autre de BTC et ETH. Entre 250 000 et 300 000 pas, il retombe à 10 145 à cause de DOGE (51 104 → 18 030), alors que le checkpoint à 300 000 pas fait mieux sur 7 datasets sur 9. Les actifs classiques bougent peu.
+- **Le 13 094 est optimiste.** C'est le meilleur de 7 modèles évalués (6 checkpoints et le modèle de fin), choisi sur les mêmes données que celles du score. DOGE pèse 43 % de ce score, contre 20 % pour le modèle de fin : choisir le meilleur checkpoint revient surtout à choisir le meilleur résultat sur DOGE.
+- **Un seul pas d'apprentissage peut déplacer le score de plus de 1 000.** Le modèle de fin ne diffère du checkpoint à 300 000 pas que d'une mise à jour du réseau : Stable-Baselines3 en fait une dernière après la dernière évaluation intermédiaire. Il fait pourtant 11 262 au lieu de 10 145. La politique reste très sensible, surtout en levier sur les cryptos.
+- **Une seule seed.** À 100 000 pas, les seeds allaient de 4 533 à 8 456 avec la même configuration. Il faudrait les seeds 1 et 2 à 300 000 pas pour confirmer le gain.
+
 ### Récapitulatif
 
-| Run | Changement | Score (moyenne) |
+| Run | Changement | Score (moyenne des 9 datasets, et des seeds s'il y en a plusieurs) |
 |---|---|---|
 | 1 | SAC de base, positions [0, 1] | 591 |
 | 2 | + bande morte 0,10 et pénalité de trading 0,005 | 2 056 |
 | 3 | + récompense relative au marché | 3 791 (3 seeds) |
 | 4 | + levier, positions [0, 2] | **6 452** (3 seeds) |
+| 5 | + 300 000 pas au lieu de 100 000 | **13 094** (meilleur checkpoint), 11 262 (modèle de fin) ; 1 seed |
 
 *(Ajouter ici le run avec levier ×3 s'il est concluant.)*
 
@@ -172,8 +212,8 @@ Le levier a un coût en risque :
 ## 5. Ce que l'agent a appris
 
 En le rejouant sur chaque dataset avec l'application, on observe les comportements suivants :
-- une **position de fond élevée** : environ 90 % au run 3, et entre 0,9 et 1,3 en moyenne au run 4 (en levier une bonne partie du temps) ;
-- **très peu de transactions** : de l'ordre de 1 à 4 % des heures ;
+- une **position de fond élevée** : environ 90 % au run 3, entre 0,9 et 1,3 en moyenne au run 4 et entre 0,76 et 1,57 au run 5 selon le dataset (en levier une bonne partie du temps) ;
+- **peu de transactions** : de 0,5 à 11 % des heures selon l'actif au run 4, de 0,2 à 5 % au run 5 ;
 - **des sorties et des réductions d'exposition courtes**, de quelques heures à quelques jours, plutôt que de grandes sorties de marché. L'agent n'a pas appris à éviter le krach de 2022 ;
 - **un apport du timing variable selon l'actif.** À exposition égale (run 4, seed 0), il va de −11 % sur l'or à +17 % sur BTC, +31 % sur AAPL et +80 % sur ETH. Il est **très amplifié sur DOGE**, l'actif le plus volatil, dans un sens comme dans l'autre selon la seed.
 
@@ -189,15 +229,18 @@ En le rejouant sur chaque dataset avec l'application, on observe les comportemen
 
 Aucun de ces portefeuilles ne fait faillite, car aucun actif n'est jamais descendu à plus de 19 % sous son prix de départ. La métrique du sujet récompense donc fortement la prise de risque sur une période haussière. Le score seul ne mesure pas la qualité de la stratégie : il faut aussi regarder le risque (les chutes maximales) et la comparaison **à exposition égale**.
 
-**DOGE domine la variance du score.** Selon la seed, le résultat sur DOGE va de 444 à 37 426. Une moyenne sur plusieurs seeds, et l'analyse hors DOGE, sont indispensables pour conclure.
+Le run 5 nuance ce constat, sur les données d'entraînement. Une position fixe égale à la position moyenne de l'agent sur chaque dataset, tenue sans bouger, donne 3 882 ; le modèle de fin fait 11 262, près de 3 fois plus. Le timing de l'agent apporte donc de la valeur sur cet historique, surtout sur les cryptos. Le meilleur checkpoint (13 094) dépasse même le *buy & hold* ×5 statique, mais uniquement grâce à DOGE : hors DOGE, il reste nettement en dessous (8 343 contre 12 498). Rien ne montre encore que ce timing fonctionnerait sur des données jamais vues.
+
+**DOGE domine la variance du score d'une seed à l'autre** : selon la seed, le résultat sur DOGE va de 444 à 37 426. Au sein du run 5, d'un checkpoint à l'autre, BTC et ETH varient autant que DOGE (BTC passe de 9 269 à 27 946 entre 200 000 et 300 000 pas). Une moyenne sur plusieurs seeds, et l'analyse hors DOGE, sont indispensables pour conclure.
 
 ---
 
 ## 7. Limites
 
 - **Pas de jeu de test séparé.** Comme le demande le sujet, l'évaluation se fait sur les mêmes données que l'entraînement. Le score mesure donc l'adaptation à cet historique, pas la capacité à trader un marché inconnu. C'est le risque d'overfit souligné dans le sujet.
-- **Seulement 3 seeds par configuration**, faute de temps de calcul (environ 15 min par run sur CPU).
-- **Le budget d'entraînement est court** (100 000 pas, soit moins d'un passage sur les données).
+- **Le meilleur checkpoint est choisi sur les données d'évaluation**, ce qui rend le score retenu optimiste (run 5 : 13 094 contre 11 262 pour le modèle de fin).
+- **Seulement 3 seeds pour les runs 3 et 4, et une seule pour les runs 1, 2 et 5**, faute de temps de calcul (environ 15 min par run de 100 000 pas sur CPU, 60 min pour 300 000).
+- **Le budget d'entraînement reste court.** Les épisodes sont répartis presque également entre les datasets : à 300 000 pas (417 épisodes de 720 h, environ 46 par dataset), l'agent a vu à peine 0,7 fois l'historique de BTC, mais près de 10 fois celui d'AAPL. Le run 5 (une seule seed) suggère qu'à 100 000 pas, l'entraînement n'était pas terminé : le score ne dépasse nettement celui de 100 000 pas qu'à partir de 250 000 pas. Sans jeu de test, on ne peut pas dire si ce gain vient d'un meilleur apprentissage ou d'une meilleure adaptation à l'historique.
 - **Les marchés sont tous haussiers sur la période :** les conclusions sur le levier ne tiendraient pas sur un marché baissier.
 - Les données sont horaires, et sans information exogène (actualités, carnet d'ordres).
 
@@ -209,6 +252,7 @@ Aucun de ces portefeuilles ne fait faillite, car aucun actif n'est jamais descen
 2. **Un ensemble de seeds** : moyenner les positions de plusieurs modèles pour réduire la variance, en particulier sur DOGE.
 3. **Une validation sur des données jamais vues** : entraîner sur les 80 % premiers de chaque dataset, puis tester sur les 20 % finaux.
 4. **Une étude risque/rendement selon le levier maximal** (×1, ×2, ×3, ×5), avec la chute maximale de chaque configuration.
+5. **Confirmer l'effet d'un entraînement plus long** : relancer le run 5 avec d'autres seeds, puis essayer plus de 300 000 pas.
 
 ---
 
@@ -218,8 +262,8 @@ Aucun de ces portefeuilles ne fait faillite, car aucun actif n'est jamais descen
   - `sac_stan.ipynb` : le notebook complet ;
   - `stan_sac/` : la même logique sous forme de package ;
   - `app_sac.py` : l'interface.
-- Lancer l'interface : `streamlit run app_sac.py`, puis la page « Lancer un entraînement ». Le bouton « Valeurs du notebook » et les réglages de chaque run (dans sa config WandB) permettent de reproduire chaque expérience. À seed égale, les résultats sont identiques.
-- Runs WandB (projet `devenir-riche`) : `stan_sac_1204_1550`, `stan_sac_deadband`, `stan_sac_rendement_marche`, `stan_sac_seed1`, `stan_sac_seed2`, `stan_sac_levier2`, `stan_sac_levier2_seed1`, `stan_sac_levier2_seed2`.
+- Lancer l'interface : `streamlit run app_sac.py`, puis la page « Lancer un entraînement ». Le bouton « Valeurs du notebook » et les réglages de chaque run (dans sa config WandB) permettent de reproduire chaque expérience. L'évaluation tous les 50 000 pas, qui détermine les checkpoints disponibles, n'est pas enregistrée dans la config WandB : c'est la valeur par défaut. Sur la même machine et avec les mêmes versions des bibliothèques, les résultats sont identiques à seed égale : le run 5 reproduit exactement le run 4 (seed 0) jusqu'à 100 000 pas.
+- Runs WandB (projet `devenir-riche`) : `stan_sac_1204_1550`, `stan_sac_deadband`, `stan_sac_rendement_marche`, `stan_sac_seed1`, `stan_sac_seed2`, `stan_sac_levier2`, `stan_sac_levier2_seed1`, `stan_sac_levier2_seed2`, `stan_sac_1211_134859`.
 
 ## Références
 
