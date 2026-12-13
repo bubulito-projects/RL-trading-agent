@@ -1,6 +1,9 @@
 data/
 wandb/
+runs/
+models/
 .ipynb_checkpoints/
 __pycache__/
 .venv/
 *.zip
+graphiques/

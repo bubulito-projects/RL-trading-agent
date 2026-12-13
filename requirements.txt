@@ -3,3 +3,4 @@ pandas
 gym-trading-env-continuous
 stable-baselines3
 wandb
+matplotlib
